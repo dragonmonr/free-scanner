@@ -361,12 +361,38 @@ textarea:focus {
   object-fit: contain;
 }
 
-.camera-guide {
+.live-outline {
   position: absolute;
-  inset: 8% 7%;
-  border: 2px dashed rgba(255, 255, 255, 0.45);
-  border-radius: 12px;
   pointer-events: none;
+}
+
+.live-outline polygon {
+  fill: rgba(240, 168, 58, 0.18);
+  stroke: #f0a83a;
+  stroke-width: 3px;
+  vector-effect: non-scaling-stroke;
+  stroke-linejoin: round;
+  transition: all 0.25s ease;
+}
+
+.cam-status {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+  border-radius: 999px;
+  padding: 8px 16px;
+  font-size: 0.9rem;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.cam-status.found {
+  background: rgba(240, 168, 58, 0.95);
+  color: #1d2422;
+  font-weight: 600;
 }
 
 .camera-bottom {
@@ -450,6 +476,12 @@ textarea:focus {
 .camera-message h2 {
   margin: 0 0 8px;
   font-size: 1.2rem;
+}
+
+.camera .btn:not(.primary) {
+  background: transparent;
+  border-color: rgba(255, 255, 255, 0.5);
+  color: #fff;
 }
 
 .camera-message p {
@@ -1016,6 +1048,13 @@ input[type='range'] {
   border-top-color: #fff;
 }
 
+@keyframes drop {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -12px);
+  }
+}
+
 @keyframes spin {
   to {
     transform: rotate(360deg);
@@ -1025,7 +1064,7 @@ input[type='range'] {
 .toast {
   position: fixed;
   left: 50%;
-  bottom: calc(110px + var(--safe-bottom));
+  top: calc(14px + var(--safe-top));
   transform: translateX(-50%);
   background: #1d2422;
   color: #fff;
@@ -1033,8 +1072,10 @@ input[type='range'] {
   padding: 12px 18px;
   z-index: 70;
   max-width: calc(100% - 32px);
+  width: max-content;
+  text-align: center;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
-  animation: fade 0.2s ease;
+  animation: drop 0.2s ease;
 }
 
 .toast.error {
