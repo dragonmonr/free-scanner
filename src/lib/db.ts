@@ -1,14 +1,28 @@
-// Saved documents live in IndexedDB, in this browser on this device only.
+// Saved documents live in IndexedDB: the browser's private storage for this
+// site, on this device only. Nothing here is ever sent anywhere.
+//
+// When App lock is on, every document (pages, text, name, thumbnail, dates) is
+// stored encrypted. See crypto.ts.
+import { createKey, open as openSealed, pack, rewrapKey, seal, unlockKey, unpack, type Sealed, type WrappedKey } from './crypto';
 import type { DocSummary, ScanDoc } from './types';
 
 const DB_NAME = 'free-scanner';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const DOCS = 'docs';
 const SUMMARIES = 'summaries';
+const SETTINGS = 'settings';
+const LOCK_KEY = 'lock';
+
+// An encrypted record. Plain records are the ScanDoc / DocSummary objects themselves.
+interface EncryptedRecord {
+  id: string;
+  sealed: Sealed;
+}
 
 let dbPromise: Promise<IDBDatabase> | null = null;
+let dataKey: CryptoKey | null = null;
 
-function open(): Promise<IDBDatabase> {
+function openDb(): Promise<IDBDatabase> {
   if (!dbPromise) {
     dbPromise = new Promise((resolve, reject) => {
       if (!('indexedDB' in window)) {
@@ -20,8 +34,17 @@ function open(): Promise<IDBDatabase> {
         const db = req.result;
         if (!db.objectStoreNames.contains(DOCS)) db.createObjectStore(DOCS, { keyPath: 'id' });
         if (!db.objectStoreNames.contains(SUMMARIES)) db.createObjectStore(SUMMARIES, { keyPath: 'id' });
+        if (!db.objectStoreNames.contains(SETTINGS)) db.createObjectStore(SETTINGS);
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        const db = req.result;
+        // If another tab upgrades or deletes the database, let it.
+        db.onversionchange = () => {
+          db.close();
+          dbPromise = null;
+        };
+        resolve(db);
+      };
       req.onerror = () => reject(req.error ?? new Error('Could not open storage'));
       req.onblocked = () => reject(new Error('Storage is busy. Close other tabs of this app and try again.'));
     });
@@ -54,6 +77,113 @@ function request<T>(r: IDBRequest<T>): Promise<T> {
   });
 }
 
+const isEncrypted = (r: unknown): r is EncryptedRecord => !!r && typeof r === 'object' && 'sealed' in r;
+
+// ---------- App lock ----------
+
+export async function getLockConfig(): Promise<WrappedKey | undefined> {
+  const db = await openDb();
+  return request<WrappedKey | undefined>(db.transaction(SETTINGS).objectStore(SETTINGS).get(LOCK_KEY));
+}
+
+export async function isLockEnabled(): Promise<boolean> {
+  return !!(await getLockConfig());
+}
+
+export function isUnlocked(): boolean {
+  return dataKey !== null;
+}
+
+/** Forgets the key. Saved documents can't be read again until the passcode is entered. */
+export function lock() {
+  dataKey = null;
+}
+
+/** Returns false if the passcode is wrong. */
+export async function unlock(passcode: string): Promise<boolean> {
+  const cfg = await getLockConfig();
+  if (!cfg) return true;
+  const key = await unlockKey(cfg, passcode);
+  if (!key) return false;
+  dataKey = key;
+  return true;
+}
+
+async function requireKey(): Promise<CryptoKey | null> {
+  const cfg = await getLockConfig();
+  if (!cfg) return null;
+  if (!dataKey) throw new Error('The app is locked. Unlock it to continue.');
+  return dataKey;
+}
+
+async function encodeRecord<T extends { id: string }>(value: T, key: CryptoKey | null): Promise<T | EncryptedRecord> {
+  if (!key) return value;
+  return { id: value.id, sealed: await seal(key, await pack(value)) };
+}
+
+async function decodeRecord<T>(rec: T | EncryptedRecord | undefined): Promise<T | undefined> {
+  if (!rec) return undefined;
+  if (!isEncrypted(rec)) return rec as T;
+  if (!dataKey) throw new Error('The app is locked. Unlock it to continue.');
+  return unpack<T>(await openSealed(dataKey, rec.sealed));
+}
+
+/** Turns on App lock and encrypts every saved document. */
+export async function enableLock(passcode: string): Promise<void> {
+  if (await isLockEnabled()) throw new Error('App lock is already on');
+  const { key, wrapped } = await createKey(passcode);
+  const db = await openDb();
+  // Save the lock first, so documents encrypted below can always be read back.
+  const tx = db.transaction(SETTINGS, 'readwrite');
+  tx.objectStore(SETTINGS).put(wrapped, LOCK_KEY);
+  await done(tx);
+  dataKey = key;
+  await rewriteAll(key);
+}
+
+/** Turns off App lock and stores documents unencrypted again. */
+export async function disableLock(passcode: string): Promise<boolean> {
+  if (!(await unlock(passcode))) return false;
+  await rewriteAll(null);
+  const db = await openDb();
+  const tx = db.transaction(SETTINGS, 'readwrite');
+  tx.objectStore(SETTINGS).delete(LOCK_KEY);
+  await done(tx);
+  dataKey = null;
+  return true;
+}
+
+export async function changePasscode(oldPass: string, newPass: string): Promise<boolean> {
+  const cfg = await getLockConfig();
+  if (!cfg) return false;
+  const next = await rewrapKey(cfg, oldPass, newPass);
+  if (!next) return false;
+  const db = await openDb();
+  const tx = db.transaction(SETTINGS, 'readwrite');
+  tx.objectStore(SETTINGS).put(next, LOCK_KEY);
+  await done(tx);
+  return true;
+}
+
+// Re-saves every document one at a time, encrypted with `key` (or plain if null).
+// One at a time keeps memory low; each record says whether it's encrypted, so
+// stopping halfway (battery died) never loses anything.
+async function rewriteAll(key: CryptoKey | null) {
+  const db = await openDb();
+  const ids = (await request(db.transaction(DOCS).objectStore(DOCS).getAllKeys())) as string[];
+  for (const id of ids) {
+    const doc = await decodeRecord<ScanDoc>(await request(db.transaction(DOCS).objectStore(DOCS).get(id)));
+    if (!doc) continue;
+    const [d, s] = await Promise.all([encodeRecord(doc, key), encodeRecord(summarize(doc), key)]);
+    const tx = db.transaction([DOCS, SUMMARIES], 'readwrite');
+    tx.objectStore(DOCS).put(d);
+    tx.objectStore(SUMMARIES).put(s);
+    await done(tx);
+  }
+}
+
+// ---------- Documents ----------
+
 export function summarize(doc: ScanDoc): DocSummary {
   return {
     id: doc.id,
@@ -66,26 +196,29 @@ export function summarize(doc: ScanDoc): DocSummary {
 }
 
 export async function saveDoc(doc: ScanDoc): Promise<void> {
-  const db = await open();
+  const key = await requireKey();
+  const [d, s] = await Promise.all([encodeRecord(doc, key), encodeRecord(summarize(doc), key)]);
+  const db = await openDb();
   const tx = db.transaction([DOCS, SUMMARIES], 'readwrite');
-  tx.objectStore(DOCS).put(doc);
-  tx.objectStore(SUMMARIES).put(summarize(doc));
+  tx.objectStore(DOCS).put(d);
+  tx.objectStore(SUMMARIES).put(s);
   await done(tx);
 }
 
 export async function loadDoc(id: string): Promise<ScanDoc | undefined> {
-  const db = await open();
-  return request<ScanDoc | undefined>(db.transaction(DOCS).objectStore(DOCS).get(id));
+  const db = await openDb();
+  return decodeRecord<ScanDoc>(await request(db.transaction(DOCS).objectStore(DOCS).get(id)));
 }
 
 export async function listDocs(): Promise<DocSummary[]> {
-  const db = await open();
-  const all = await request<DocSummary[]>(db.transaction(SUMMARIES).objectStore(SUMMARIES).getAll());
-  return all.sort((a, b) => b.updatedAt - a.updatedAt);
+  const db = await openDb();
+  const all = await request<unknown[]>(db.transaction(SUMMARIES).objectStore(SUMMARIES).getAll());
+  const out = (await Promise.all(all.map((r) => decodeRecord<DocSummary>(r as DocSummary)))) as DocSummary[];
+  return out.sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 export async function deleteDoc(id: string): Promise<void> {
-  const db = await open();
+  const db = await openDb();
   const tx = db.transaction([DOCS, SUMMARIES], 'readwrite');
   tx.objectStore(DOCS).delete(id);
   tx.objectStore(SUMMARIES).delete(id);
@@ -100,6 +233,26 @@ export async function renameDoc(id: string, name: string): Promise<void> {
   await saveDoc(doc);
 }
 
+/** Deletes every saved document, the lock and all settings from this device. */
+export async function deleteEverything(): Promise<void> {
+  dataKey = null;
+  const db = await openDb().catch(() => null);
+  db?.close();
+  dbPromise = null;
+  await new Promise<void>((resolve, reject) => {
+    const req = indexedDB.deleteDatabase(DB_NAME);
+    req.onsuccess = () => resolve();
+    req.onerror = () => reject(req.error ?? new Error('Could not delete saved data'));
+    req.onblocked = () => resolve(); // finishes once other tabs close
+  });
+  try {
+    localStorage.clear();
+    sessionStorage.clear();
+  } catch {
+    /* storage disabled */
+  }
+}
+
 /** Asks the browser not to clear saved scans when the phone runs low on space. */
 export async function askForPersistentStorage() {
   try {
@@ -108,5 +261,15 @@ export async function askForPersistentStorage() {
     }
   } catch {
     /* not supported; nothing to do */
+  }
+}
+
+/** How much space saved scans use, if the browser can tell. */
+export async function storageUsed(): Promise<number | null> {
+  try {
+    const e = await navigator.storage?.estimate?.();
+    return e?.usage ?? null;
+  } catch {
+    return null;
   }
 }
