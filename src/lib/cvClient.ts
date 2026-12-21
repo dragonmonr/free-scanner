@@ -53,6 +53,11 @@ export function detectCorners(image: ImageData): Promise<Corners | null> {
   return call({ type: 'detect', image });
 }
 
+/** Snaps rough corners onto the paper's real edges. */
+export function refineCorners(image: ImageData, corners: Corners): Promise<Corners> {
+  return call({ type: 'refine', image, corners });
+}
+
 export function warpPage(image: ImageData, corners: Corners, maxSize: number): Promise<ImageData> {
   return call({ type: 'warp', image, corners, maxSize });
 }

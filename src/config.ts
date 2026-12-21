@@ -11,3 +11,5 @@ export const MAX_SOURCE_SIZE = 3000;
 export const PREVIEW_SIZE = 1100;
 // Size used for corner detection. Small is fast and still accurate enough.
 export const DETECT_SIZE = 640;
+// Size used to fine-tune the corners so they sit exactly on the paper's edges.
+export const REFINE_SIZE = 1600;
