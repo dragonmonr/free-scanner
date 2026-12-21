@@ -588,7 +588,7 @@ function applyFilter(
     cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
     work = flattenChannel(cv, pool, gray);
     paperCurve(cv, work, 238, 1.25);
-    sharpen(cv, pool, work, 0.3);
+    sharpen(cv, pool, work, 0.5, Math.max(1, Math.max(work.cols, work.rows) / 1800));
     cleanEdges(work);
     fixRim(cv, work);
   } else if (filter === 'enhance') {
@@ -604,8 +604,8 @@ function applyFilter(
     }
     work = pool.add(new cv.Mat());
     cv.merge(flat, work);
-    paperCurve(cv, work, 236, 1.35);
-    sharpen(cv, pool, work, 0.35);
+    paperCurve(cv, work, 236, 1.45);
+    sharpen(cv, pool, work, 0.55, Math.max(1, Math.max(work.cols, work.rows) / 1800));
     cleanEdges(work);
     fixRim(cv, work);
   } else {
@@ -677,6 +677,18 @@ function toImageData(m: any): ImageData {
   return new ImageData(new Uint8ClampedArray(m.data), m.cols, m.rows);
 }
 
+// The last cleaned-up preview page, reused while sliders move.
+let cached: { id: string; mat: any } | null = null;
+
+function adjustLight(cv: CV, pool: Pool, rgba: any, brightness: number, contrast: number) {
+  if (brightness === 0 && contrast === 0) return rgba;
+  const rgb = pool.add(new cv.Mat());
+  cv.cvtColor(rgba, rgb, cv.COLOR_RGBA2RGB);
+  const alpha = 1 + contrast / 100;
+  rgb.convertTo(rgb, -1, alpha, brightness * 1.28 + 128 * (1 - alpha));
+  return toRgba(cv, pool, rgb);
+}
+
 async function handle(req: WorkerRequest): Promise<{ result: unknown; transfer: Transferable[] }> {
   const cv = await loadCv();
   if (req.type === 'init') return { result: true, transfer: [] };
@@ -692,12 +704,27 @@ async function handle(req: WorkerRequest): Promise<{ result: unknown; transfer: 
   try {
     if (req.type === 'warp') {
       const src = pool.add(cv.matFromImageData(req.image));
-      const out = toImageData(warp(cv, pool, src, req.corners, req.maxSize));
+      const out = toImageData(warp(cv, pool, src, req.corners, req.maxSize, req.maxSize));
       return { result: out, transfer: [out.data.buffer] };
     }
     if (req.type === 'filter') {
-      const src = pool.add(cv.matFromImageData(req.image));
-      const filtered = applyFilter(cv, pool, src, req.filter, req.brightness, req.contrast);
+      let filtered: any;
+      if (req.key && req.filter !== 'bw') {
+        // Moving a slider only changes brightness/contrast, which is applied
+        // last. Keep the cleaned-up page and redo just that cheap step.
+        const id = `${req.key}|${req.filter}`;
+        if (!cached || cached.id !== id) {
+          cached?.mat.delete();
+          cached = null;
+          const src = pool.add(cv.matFromImageData(req.image));
+          const base = applyFilter(cv, pool, src, req.filter, 0, 0);
+          cached = { id, mat: base.clone() };
+        }
+        filtered = adjustLight(cv, pool, cached.mat, req.brightness, req.contrast);
+      } else {
+        const src = pool.add(cv.matFromImageData(req.image));
+        filtered = applyFilter(cv, pool, src, req.filter, req.brightness, req.contrast);
+      }
       const out = toImageData(rotate(cv, pool, filtered, req.rotation));
       return { result: out, transfer: [out.data.buffer] };
     }

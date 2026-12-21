@@ -30,10 +30,14 @@ function loadPrefs(): { format: Format; size: PageSize; quality: number } {
     return {
       format: p.format === 'jpg' ? 'jpg' : 'pdf',
       size: p.size === 'fit' ? 'fit' : 'a4',
-      quality: typeof p.quality === 'number' && p.quality >= 40 && p.quality <= 100 ? p.quality : 85,
+      // 85 was the old default; move people who never changed it up to the new one.
+      quality:
+        typeof p.quality === 'number' && p.quality >= 40 && p.quality <= 100 && !(p.quality === 85 && !p.v)
+          ? p.quality
+          : 92,
     };
   } catch {
-    return { format: 'pdf', size: 'a4', quality: 85 };
+    return { format: 'pdf', size: 'a4', quality: 92 };
   }
 }
 
@@ -49,7 +53,7 @@ export default function ExportSheet({ doc, onClose, say }: Props) {
   const qualityLabel = quality >= 92 ? 'Best' : quality >= 75 ? 'Good' : quality >= 60 ? 'Smaller file' : 'Smallest file';
 
   async function build(): Promise<File[]> {
-    localStorage.setItem(PREFS_KEY, JSON.stringify({ format, size, quality }));
+    localStorage.setItem(PREFS_KEY, JSON.stringify({ format, size, quality, v: 2 }));
     const base = safeFileName(name);
     const q = quality / 100;
     if (format === 'pdf') {

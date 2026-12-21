@@ -69,7 +69,7 @@ export async function renderDraft(d: Draft): Promise<Page> {
     contrast: d.edit.contrast,
     rotation: d.edit.rotation,
   });
-  const output = await imageDataToBlob(out, 0.92);
+  const output = await imageDataToBlob(out, 0.95);
   const thumb = await makeThumb(output);
   return {
     id: d.pageId ?? uid(),
