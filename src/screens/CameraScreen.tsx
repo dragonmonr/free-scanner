@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { IconClose, IconImage } from '../components/Icons';
+import { IconClose, IconImage, IconTorch } from '../components/Icons';
 import { detectCorners } from '../lib/cvClient';
 import { canvasToBlob } from '../lib/image';
 import type { Corners } from '../lib/types';
@@ -15,6 +15,30 @@ type CamState =
   | { kind: 'starting' }
   | { kind: 'live' }
   | { kind: 'failed'; title: string; detail: string };
+
+// What the shutter is doing right now.
+type Shot = 'idle' | 'steady' | 'focus' | 'taking';
+
+// Chrome on Android (and desktop) can take a real full-resolution still from
+// the camera. Safari on iPhone can't, so there the shutter opens the phone's
+// own camera instead. Either way the picture is a proper photo, never a frame
+// grabbed from the video preview.
+type CaptureCtor = new (track: MediaStreamTrack) => {
+  takePhoto(settings?: Record<string, unknown>): Promise<Blob>;
+  getPhotoCapabilities(): Promise<{
+    imageWidth?: { max: number };
+    imageHeight?: { max: number };
+    fillLightMode?: string[];
+  }>;
+};
+const ImageCaptureApi = (window as unknown as { ImageCapture?: CaptureCtor }).ImageCapture;
+const canTakeStill = typeof ImageCaptureApi === 'function';
+
+interface TrackCaps {
+  focusMode?: string[];
+  torch?: boolean;
+  pointsOfInterest?: unknown;
+}
 
 function explain(err: unknown): { title: string; detail: string } {
   const name = err instanceof DOMException ? err.name : '';
@@ -43,18 +67,148 @@ function explain(err: unknown): { title: string; detail: string } {
   return { title: "Couldn't start the camera", detail: 'Pick photos from your gallery instead.' };
 }
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('timeout')), ms);
+    p.then(
+      (v) => {
+        clearTimeout(t);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(t);
+        reject(e);
+      },
+    );
+  });
+}
+
+// Tiny greyscale copy of the current preview, used to tell when the phone
+// has stopped moving and to check which way up a still photo came out.
+function tinyGrey(src: CanvasImageSource, sw: number, sh: number, w: number, h: number): Float32Array {
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d', { willReadFrequently: true })!;
+  ctx.drawImage(src, 0, 0, sw, sh, 0, 0, w, h);
+  const d = ctx.getImageData(0, 0, w, h).data;
+  const out = new Float32Array(w * h);
+  for (let i = 0; i < out.length; i++) out[i] = d[i * 4] * 0.3 + d[i * 4 + 1] * 0.59 + d[i * 4 + 2] * 0.11;
+  return out;
+}
+
+function similarity(a: Float32Array, b: Float32Array): number {
+  const n = a.length;
+  let ma = 0;
+  let mb = 0;
+  for (let i = 0; i < n; i++) {
+    ma += a[i];
+    mb += b[i];
+  }
+  ma /= n;
+  mb /= n;
+  let num = 0;
+  let da = 0;
+  let db = 0;
+  for (let i = 0; i < n; i++) {
+    const x = a[i] - ma;
+    const y = b[i] - mb;
+    num += x * y;
+    da += x * x;
+    db += y * y;
+  }
+  return num / (Math.sqrt(da * db) || 1);
+}
+
+// Waits until the picture stops moving (or gives up after `max` ms).
+async function waitUntilSteady(v: HTMLVideoElement, max: number, cancelled: () => boolean) {
+  const start = Date.now();
+  let prev: Float32Array | null = null;
+  let calm = 0;
+  while (Date.now() - start < max && !cancelled()) {
+    const cur = tinyGrey(v, v.videoWidth, v.videoHeight, 48, 48);
+    if (prev) {
+      let diff = 0;
+      for (let i = 0; i < cur.length; i++) diff += Math.abs(cur[i] - prev[i]);
+      diff /= cur.length;
+      calm = diff < 3.5 ? calm + 1 : 0;
+      if (calm >= 3) return;
+    }
+    prev = cur;
+    await sleep(90);
+  }
+}
+
+// Some phones hand back the still in the sensor's own orientation. Compare it
+// with what the preview showed and turn it to match.
+async function matchPreview(photo: Blob, v: HTMLVideoElement): Promise<Blob> {
+  let bmp: ImageBitmap;
+  try {
+    bmp = await createImageBitmap(photo, { imageOrientation: 'from-image' });
+  } catch {
+    return photo;
+  }
+  try {
+    const previewPortrait = v.videoHeight > v.videoWidth;
+    const photoPortrait = bmp.height > bmp.width;
+    if (previewPortrait === photoPortrait) return photo;
+    // Try both quarter turns and keep the one that looks like the preview.
+    const ref = tinyGrey(v, v.videoWidth, v.videoHeight, 32, 32);
+    const turned = (dir: 1 | -1) => {
+      const c = document.createElement('canvas');
+      c.width = bmp.height;
+      c.height = bmp.width;
+      const ctx = c.getContext('2d')!;
+      ctx.translate(c.width / 2, c.height / 2);
+      ctx.rotate((dir * Math.PI) / 2);
+      ctx.drawImage(bmp, -bmp.width / 2, -bmp.height / 2);
+      return c;
+    };
+    const cw = turned(1);
+    const ccw = turned(-1);
+    const sCw = similarity(ref, tinyGrey(cw, cw.width, cw.height, 32, 32));
+    const sCcw = similarity(ref, tinyGrey(ccw, ccw.width, ccw.height, 32, 32));
+    return await canvasToBlob(sCw >= sCcw ? cw : ccw, 'image/jpeg', 0.95);
+  } finally {
+    bmp.close();
+  }
+}
+
 export default function CameraScreen({ onPhoto, onFiles, onClose, pageCount }: Props) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const capsRef = useRef<TrackCaps>({});
   const fileRef = useRef<HTMLInputElement>(null);
+  const systemCamRef = useRef<HTMLInputElement>(null);
   const [state, setState] = useState<CamState>({ kind: 'starting' });
   const [flash, setFlash] = useState(0);
-  const [taking, setTaking] = useState(false);
+  const [shot, setShot] = useState<Shot>('idle');
   const [attempt, setAttempt] = useState(0);
+  const [torchOk, setTorchOk] = useState(false);
+  const [torchOn, setTorchOn] = useState(false);
+  const [focusAt, setFocusAt] = useState<{ x: number; y: number; n: number } | null>(null);
+  const [notice, setNotice] = useState('');
+  // When a still photo fails once, the next tap uses the phone's own camera.
+  const [useSystemCam, setUseSystemCam] = useState(!canTakeStill);
   // Live page outline: corners as fractions (0..1) of the video frame.
   const [live, setLive] = useState<Corners | null>(null);
   const [box, setBox] = useState({ x: 0, y: 0, w: 0, h: 0 });
   const viewRef = useRef<HTMLDivElement>(null);
+  const aliveRef = useRef(true);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
+  function stopStream() {
+    streamRef.current?.getTracks().forEach((t) => t.stop());
+    streamRef.current = null;
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -69,8 +223,8 @@ export default function CameraScreen({ onPhoto, onFiles, onClose, pageCount }: P
           audio: false,
           video: {
             facingMode: { ideal: 'environment' },
-            width: { ideal: 3840 },
-            height: { ideal: 2160 },
+            width: { ideal: 1920 },
+            height: { ideal: 1080 },
           },
         });
         if (cancelled) {
@@ -78,6 +232,15 @@ export default function CameraScreen({ onPhoto, onFiles, onClose, pageCount }: P
           return;
         }
         streamRef.current = stream;
+        const track = stream.getVideoTracks()[0];
+        const caps = ((track.getCapabilities?.() ?? {}) as TrackCaps) || {};
+        capsRef.current = caps;
+        setTorchOk(!!caps.torch);
+        setTorchOn(false);
+        // Keep the lens focusing by itself while the person lines up the page.
+        if (caps.focusMode?.includes('continuous')) {
+          track.applyConstraints({ advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet] }).catch(() => undefined);
+        }
         const v = videoRef.current;
         if (v) {
           v.srcObject = stream;
@@ -92,8 +255,7 @@ export default function CameraScreen({ onPhoto, onFiles, onClose, pageCount }: P
     start();
     return () => {
       cancelled = true;
-      streamRef.current?.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
+      stopStream();
     };
   }, [attempt]);
 
@@ -153,28 +315,149 @@ export default function CameraScreen({ onPhoto, onFiles, onClose, pageCount }: P
     };
   }, [state.kind]);
 
-  async function shoot() {
+  // Coming back from the phone's camera without a photo: start the preview again.
+  useEffect(() => {
+    const back = () => {
+      if (!document.hidden && !streamRef.current && aliveRef.current) setAttempt((n) => n + 1);
+    };
+    const input = systemCamRef.current;
+    input?.addEventListener('cancel', back);
+    return () => input?.removeEventListener('cancel', back);
+  }, []);
+
+  function openSystemCamera() {
+    // Free the camera first, or iPhones may show a black viewfinder.
+    stopStream();
+    setState({ kind: 'starting' });
+    systemCamRef.current?.click();
+  }
+
+  async function takeStill() {
     const v = videoRef.current;
-    if (!v || !v.videoWidth || taking) return;
-    setTaking(true);
-    setFlash((n) => n + 1);
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (!v || !track || !ImageCaptureApi) return openSystemCamera();
+    const caps = capsRef.current;
+    const gone = () => !aliveRef.current;
     try {
-      const c = document.createElement('canvas');
-      c.width = v.videoWidth;
-      c.height = v.videoHeight;
-      c.getContext('2d')!.drawImage(v, 0, 0);
-      const blob = await canvasToBlob(c, 'image/jpeg', 0.95);
-      onPhoto(blob);
+      setNotice('');
+      // 1. Wait for the hands to settle.
+      setShot('steady');
+      await waitUntilSteady(v, 1600, gone);
+      if (gone()) return;
+      // 2. Focus once on the page, then hold that focus for the shot.
+      setShot('focus');
+      if (caps.focusMode?.includes('single-shot')) {
+        await track
+          .applyConstraints({ advanced: [{ focusMode: 'single-shot' } as MediaTrackConstraintSet] })
+          .catch(() => undefined);
+        await sleep(700);
+      } else {
+        await sleep(350);
+      }
+      if (gone()) return;
+      // 3. Take the full-resolution photo.
+      setShot('taking');
+      const ic = new ImageCaptureApi(track);
+      const pc = await withTimeout(ic.getPhotoCapabilities(), 3000).catch(() => null);
+      const settings: Record<string, unknown> = {};
+      if (pc?.imageWidth?.max && pc?.imageHeight?.max) {
+        settings.imageWidth = pc.imageWidth.max;
+        settings.imageHeight = pc.imageHeight.max;
+      }
+      if (pc?.fillLightMode?.length) {
+        const want = torchOn ? 'flash' : 'off';
+        if (pc.fillLightMode.includes(want)) settings.fillLightMode = want;
+      }
+      let blob: Blob;
+      try {
+        blob = await withTimeout(ic.takePhoto(settings), 12000);
+      } catch {
+        // Some phones reject the size or light settings; try plain once.
+        blob = await withTimeout(ic.takePhoto(), 12000);
+      }
+      if (gone()) return;
+      setFlash((n) => n + 1);
+      if (!blob.size) throw new Error('empty');
+      const upright = await matchPreview(blob, v);
+      if (gone()) return;
+      onPhoto(upright);
+    } catch {
+      if (gone()) return;
+      setUseSystemCam(true);
+      setNotice("This phone wouldn't take a full photo here. Tap the button again to use your camera app.");
     } finally {
-      setTaking(false);
+      if (aliveRef.current) setShot('idle');
+      // Go back to focusing by itself for the next page.
+      if (caps.focusMode?.includes('continuous')) {
+        track.applyConstraints({ advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet] }).catch(() => undefined);
+      }
     }
+  }
+
+  function shoot() {
+    if (shot !== 'idle') return;
+    if (useSystemCam) openSystemCamera();
+    else takeStill();
+  }
+
+  async function toggleTorch() {
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (!track) return;
+    const next = !torchOn;
+    try {
+      await track.applyConstraints({ advanced: [{ torch: next } as MediaTrackConstraintSet] });
+      setTorchOn(next);
+    } catch {
+      setTorchOk(false);
+    }
+  }
+
+  // Tap the preview to focus on that spot (where the phone supports it).
+  function tapToFocus(e: React.PointerEvent<HTMLDivElement>) {
+    const track = streamRef.current?.getVideoTracks()[0];
+    const caps = capsRef.current;
+    if (!track || state.kind !== 'live' || !box.w) return;
+    const rect = viewRef.current!.getBoundingClientRect();
+    const px = e.clientX - rect.left;
+    const py = e.clientY - rect.top;
+    const x = (px - box.x) / box.w;
+    const y = (py - box.y) / box.h;
+    if (x < 0 || y < 0 || x > 1 || y > 1) return;
+    setFocusAt({ x: px, y: py, n: Date.now() });
+    if (!caps.pointsOfInterest) return;
+    const set: Record<string, unknown> = { pointsOfInterest: [{ x, y }] };
+    if (caps.focusMode?.includes('single-shot')) set.focusMode = 'single-shot';
+    track.applyConstraints({ advanced: [set as MediaTrackConstraintSet] }).catch(() => undefined);
   }
 
   function pick(e: React.ChangeEvent<HTMLInputElement>) {
     const files = Array.from(e.target.files ?? []).filter((f) => f.type.startsWith('image/') || f.type === '');
     e.target.value = '';
     if (files.length) onFiles(files);
+    else setAttempt((n) => n + 1);
   }
+
+  function pickFromSystemCamera(e: React.ChangeEvent<HTMLInputElement>) {
+    const f = e.target.files?.[0];
+    e.target.value = '';
+    if (f) onPhoto(f);
+    else setAttempt((n) => n + 1);
+  }
+
+  const statusText =
+    shot === 'steady'
+      ? 'Hold still…'
+      : shot === 'focus'
+        ? 'Focusing…'
+        : shot === 'taking'
+          ? 'Taking photo. Keep still…'
+          : notice
+            ? notice
+            : live
+              ? useSystemCam
+                ? 'Page found. Tap the button to take the photo.'
+                : 'Page found. Tap the button, then hold still.'
+              : 'Point the camera at a page';
 
   return (
     <div className="camera" role="dialog" aria-label="Camera">
@@ -183,10 +466,21 @@ export default function CameraScreen({ onPhoto, onFiles, onClose, pageCount }: P
           <IconClose />
         </button>
         {pageCount > 0 && <span className="cam-count">{pageCount} page{pageCount === 1 ? '' : 's'}</span>}
-        <span style={{ width: 52 }} />
+        {torchOk && state.kind === 'live' ? (
+          <button
+            className={`icon-btn light${torchOn ? ' on' : ''}`}
+            onClick={toggleTorch}
+            aria-label={torchOn ? 'Turn light off' : 'Turn light on'}
+            aria-pressed={torchOn}
+          >
+            <IconTorch />
+          </button>
+        ) : (
+          <span style={{ width: 52 }} />
+        )}
       </div>
 
-      <div className="camera-view" ref={viewRef}>
+      <div className="camera-view" ref={viewRef} onPointerUp={tapToFocus}>
         {state.kind !== 'failed' && (
           <>
             <video ref={videoRef} playsInline muted autoPlay />
@@ -201,9 +495,14 @@ export default function CameraScreen({ onPhoto, onFiles, onClose, pageCount }: P
                 <polygon points={live.map((p) => `${p.x},${p.y}`).join(' ')} />
               </svg>
             )}
+            {focusAt && <div key={focusAt.n} className="focus-ring" style={{ left: focusAt.x, top: focusAt.y }} />}
+            {shot !== 'idle' && <div className="cam-hold" aria-hidden="true" />}
             {state.kind === 'live' && (
-              <div className={`cam-status${live ? ' found' : ''}`} role="status">
-                {live ? 'Page found. Hold steady and tap the button.' : 'Point the camera at a page'}
+              <div
+                className={`cam-status${live || shot !== 'idle' ? ' found' : ''}${notice && shot === 'idle' ? ' wrap' : ''}`}
+                role="status"
+              >
+                {statusText}
               </div>
             )}
             {state.kind === 'starting' && (
@@ -240,9 +539,9 @@ export default function CameraScreen({ onPhoto, onFiles, onClose, pageCount }: P
           </button>
         </div>
         <button
-          className="shutter"
+          className={`shutter${shot !== 'idle' ? ' busy' : ''}`}
           onClick={shoot}
-          disabled={state.kind !== 'live' || taking}
+          disabled={(state.kind !== 'live' && !useSystemCam) || shot !== 'idle'}
           aria-label="Take photo"
         />
         <div className="cam-side" />
@@ -256,6 +555,16 @@ export default function CameraScreen({ onPhoto, onFiles, onClose, pageCount }: P
         className="visually-hidden"
         onChange={pick}
         aria-label="Choose photos"
+      />
+      <input
+        ref={systemCamRef}
+        type="file"
+        accept="image/*"
+        capture="environment"
+        className="visually-hidden"
+        onChange={pickFromSystemCamera}
+        aria-label="Take a photo with the camera app"
+        tabIndex={-1}
       />
     </div>
   );
