@@ -3,6 +3,10 @@
 // hidden metadata either.
 import { PDFDocument, rgb } from 'pdf-lib';
 import { edgeColor, reencode } from './image';
+
+// At the top quality setting, use the saved page as it is: compressing it a
+// second time would only lose detail.
+const forExport = (b: Blob, quality: number) => (quality >= 0.95 ? Promise.resolve(b) : reencode(b, quality));
 import type { Page } from './types';
 
 export type PageSize = 'a4' | 'fit';
@@ -31,7 +35,7 @@ export async function buildPdf(
   pdf.setCreator('');
   for (let i = 0; i < pages.length; i++) {
     const p = pages[i];
-    const jpg = await reencode(p.output, opts.quality);
+    const jpg = await forExport(p.output, opts.quality);
     const img = await pdf.embedJpg(await jpg.arrayBuffer());
     if (opts.size === 'fit') {
       const w = (img.width * 72) / FIT_DPI;
@@ -68,7 +72,7 @@ export async function buildJpgs(
 ): Promise<Blob[]> {
   const out: Blob[] = [];
   for (let i = 0; i < pages.length; i++) {
-    out.push(await reencode(pages[i].output, quality));
+    out.push(await forExport(pages[i].output, quality));
     onProgress?.(i + 1, pages.length);
   }
   return out;

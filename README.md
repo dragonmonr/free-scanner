@@ -14,7 +14,7 @@ No ads, no tracking, no watermarks and no limits.
 2. **Find the edges**: the four corners are detected automatically. You can drag them, and a magnifier appears under your finger. If no page is found, the corners start at the edges of the whole photo.
 3. **Flatten**: the page is straightened with a perspective correction.
 4. **Filters**: Original, Auto Enhance (evens out shadows, whitens the paper, sharpens text), Greyscale and Black & White, plus brightness, contrast and rotate, all with a live preview.
-5. **Pages**: put several scans in one document. Add, reorder, delete, or tap a page to re-edit its corners and filter.
+5. **Pages**: put several scans in one document. Press and hold a page and drag it to change the order (the arrows under each page work too). Tap a page to see it full screen, where you can pinch or double-tap to zoom, swipe between pages, and open **Crop & filter** to re-edit it.
 6. **Text (OCR)**: English, Malay and Simplified Chinese. A progress bar shows while it reads. The text box is editable, and you can copy it or download it as a .txt file.
 7. **Export**: a multi-page PDF (A4 or fit to image) or JPGs. You choose the file name and quality. Nothing is ever added to your pages.
 8. **Library**: documents are saved on the device with a thumbnail, name and date. You can search, rename and delete them.
@@ -88,7 +88,7 @@ Use a real receipt on a dark table, photographed at an angle.
 2. **Edge detection**: on the Crop screen the corners should sit on the receipt's corners. Drag one; a magnifier shows under your finger. Try **Whole photo** and **Auto detect**. A photo with no page in it should show "Couldn't find the page edges".
 3. **Flatten**: tap **Next**. The receipt should look straight, as if scanned.
 4. **Filters**: switch between the four filters. **Auto Enhance** should remove the shadow and make the paper white. Move the sliders and rotate. The preview updates as you go.
-5. **Pages**: tap **Done**, then **Add page** to scan another. Use the arrows to reorder, the bin to delete, and tap a page to change its corners or filter.
+5. **Pages**: tap **Done**, then **Add page** to scan another. Press and hold a page, then drag it to a new spot; the arrows also move it one place. Tap a page to open it full screen: pinch or double-tap to zoom, swipe to the next page, and use **Crop & filter** or **Delete**. The phone's Back button closes it.
 6. **Text**: tap **Get text**, tick the languages on the page, then **Read text**. The first run downloads the language data (a few MB) and later runs are faster. Edit the text, tap **Copy**, and paste it somewhere. Try **.txt**.
 7. **Export**: tap **Export**. Choose PDF, A4 or Fit to image, and the quality, then **Download** (or **Share** to send it straight to WhatsApp, email or Files). Open the PDF: it should have one page per scan and nothing added.
 8. **Library**: go back. The document is listed with its thumbnail, name and date. Search for it, rename it from the ⋮ menu, close the browser and reopen it (it's still there), then delete it.

@@ -24,6 +24,7 @@ const FILTERS: { id: FilterMode; label: string }[] = [
 export default function AdjustScreen({ draft, onBack, onDone, doneLabel, onEditChange }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const flatRef = useRef<ImageData | null>(null);
+  const keyRef = useRef<string>('');
   const [edit, setEdit] = useState<PageEdit>(draft.edit);
   const [ready, setReady] = useState(false);
   const [working, setWorking] = useState(false);
@@ -34,16 +35,19 @@ export default function AdjustScreen({ draft, onBack, onDone, doneLabel, onEditC
   const busyRef = useRef(false);
   const queuedRef = useRef<FilterOptions | null>(null);
 
-  // Flatten a small copy of the page once. Filters then run on that copy.
+  // Flatten the page once, straight from the full photo so the preview is as
+  // sharp as the saved page, at a size that keeps the sliders quick. Filters
+  // then run on that copy.
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
-        const small = await blobToImageData(draft.source, PREVIEW_SIZE);
-        const s = small.width / draft.width;
-        const flat = await warpPage(small, scaleCorners(draft.edit.corners, s), PREVIEW_SIZE);
+        const full = await blobToImageData(draft.source);
+        const s = full.width / draft.width;
+        const flat = await warpPage(full, scaleCorners(draft.edit.corners, s), PREVIEW_SIZE);
         if (cancelled) return;
         flatRef.current = flat;
+        keyRef.current = `${Date.now()}-${Math.random()}`;
         setReady(true);
       } catch (e) {
         if (!cancelled) setError(e instanceof Error ? e.message : 'Could not prepare the preview');
@@ -67,7 +71,7 @@ export default function AdjustScreen({ draft, onBack, onDone, doneLabel, onEditC
       let next: FilterOptions | null = o;
       while (next) {
         queuedRef.current = null;
-        const out = await filterPage(flat, next);
+        const out = await filterPage(flat, next, keyRef.current);
         const c = canvasRef.current;
         if (c) {
           c.width = out.width;

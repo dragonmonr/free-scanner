@@ -57,6 +57,8 @@ export type WorkerRequest =
   | {
       type: 'filter';
       image: ImageData;
+      /** Same key = same picture, so the worker may reuse its cleaned-up copy. */
+      key?: string;
       filter: FilterMode;
       brightness: number;
       contrast: number;

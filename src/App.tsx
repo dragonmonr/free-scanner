@@ -13,7 +13,7 @@ import {
   renameDoc,
   saveDoc,
 } from './lib/db';
-import { uid } from './lib/image';
+import { longestSide, makeThumb, THUMB_SIZE, uid } from './lib/image';
 import { draftFromFile, draftFromPage, renderDraft, type Draft } from './lib/pages';
 import type { DocSummary, Page, ScanDoc } from './lib/types';
 import AdjustScreen from './screens/AdjustScreen';
@@ -24,6 +24,7 @@ import ExportSheet from './screens/ExportSheet';
 import HomeScreen from './screens/HomeScreen';
 import LockScreen from './screens/LockScreen';
 import OcrScreen from './screens/OcrScreen';
+import PageViewer from './screens/PageViewer';
 import SecurityScreen, { autoLockSeconds } from './screens/SecurityScreen';
 
 type View =
@@ -32,6 +33,7 @@ type View =
   | { name: 'crop'; draft: Draft }
   | { name: 'adjust'; draft: Draft }
   | { name: 'document' }
+  | { name: 'page'; index: number }
   | { name: 'ocr' }
   | { name: 'security' };
 
@@ -130,6 +132,7 @@ export default function App() {
       case 'security':
         return { name: 'home' };
       case 'ocr':
+      case 'page':
         return { name: 'document' };
       default:
         return { name: 'home' };
@@ -264,7 +267,7 @@ export default function App() {
       go({ name: 'document' });
     }
     if (failed) say(`${failed} photo${failed === 1 ? '' : 's'} couldn't be opened.`, true);
-    else say(`Added ${pages.length} pages. Tap a page to fix its corners or filter.`);
+    else say(`Added ${pages.length} pages. Tap a page to see it up close.`);
   }
 
   async function finishPage(draft: Draft, edit: Draft['edit']) {
@@ -295,9 +298,27 @@ export default function App() {
       }
       setDoc(d);
       go({ name: 'document' });
+      upgradeThumbs(d);
     } catch (e) {
       say(errorText(e, "Couldn't open that document."), true);
     }
+  }
+
+  // Pages saved by older versions have small thumbnails that look soft on
+  // phone screens. Remake them from the full page, quietly, once.
+  async function upgradeThumbs(d: ScanDoc) {
+    const fresh = new Map<string, Blob>();
+    for (const page of d.pages) {
+      if ((await longestSide(page.thumb)) >= THUMB_SIZE * 0.9) continue;
+      try {
+        fresh.set(page.id, await makeThumb(page.output));
+      } catch {
+        /* keep the old one */
+      }
+    }
+    const cur = docRef.current;
+    if (!fresh.size || !cur || cur.id !== d.id) return;
+    commit({ ...cur, pages: cur.pages.map((pg) => (fresh.has(pg.id) ? { ...pg, thumb: fresh.get(pg.id)! } : pg)) });
   }
 
   async function removeDoc(id: string) {
@@ -406,11 +427,26 @@ export default function App() {
           onRename={(name) => commit({ ...doc, name })}
           onAddScan={() => go({ name: 'camera' })}
           onAddFiles={importFiles}
-          onEditPage={(i) => go({ name: 'crop', draft: draftFromPage(doc.pages[i]) })}
+          onViewPage={(i) => go({ name: 'page', index: i })}
           onMovePage={movePage}
           onDeletePage={deletePage}
           onOcr={() => go({ name: 'ocr' })}
           onExport={() => setExporting(true)}
+        />
+      )}
+
+      {view.name === 'page' && doc && (
+        <PageViewer
+          doc={doc}
+          index={view.index}
+          onIndex={(i) => setView({ name: 'page', index: i })}
+          onClose={back}
+          onEdit={(i) => go({ name: 'crop', draft: draftFromPage(doc.pages[i]) })}
+          onDelete={async (i) => {
+            const left = doc.pages.length - 1;
+            await deletePage(i);
+            if (left > 0) setView({ name: 'page', index: Math.min(i, left - 1) });
+          }}
         />
       )}
 

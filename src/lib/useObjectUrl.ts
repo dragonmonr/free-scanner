@@ -10,7 +10,11 @@ export function useObjectUrl(blob: Blob | null | undefined): string | undefined 
     }
     const u = URL.createObjectURL(blob);
     setUrl(u);
-    return () => URL.revokeObjectURL(u);
+    // Free it a moment later rather than at once: an <img> that is still
+    // loading this URL when the screen redraws would otherwise fail.
+    return () => {
+      setTimeout(() => URL.revokeObjectURL(u), 4000);
+    };
   }, [blob]);
   return url;
 }

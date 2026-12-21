@@ -69,8 +69,8 @@ export interface FilterOptions {
   rotation: Rotation;
 }
 
-export function filterPage(image: ImageData, o: FilterOptions): Promise<ImageData> {
-  return call({ type: 'filter', image, ...o });
+export function filterPage(image: ImageData, o: FilterOptions, key?: string): Promise<ImageData> {
+  return call({ type: 'filter', image, key, ...o });
 }
 
 export function processPage(

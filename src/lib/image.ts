@@ -105,8 +105,23 @@ export async function reencode(blob: Blob, quality: number, maxSize = Infinity):
   return imageDataToBlob(data, quality);
 }
 
-export async function makeThumb(blob: Blob, size = 320): Promise<Blob> {
-  return reencode(blob, 0.8, size);
+// Big enough to look sharp in the page grid on high-density phone screens.
+export const THUMB_SIZE = 720;
+
+export async function makeThumb(blob: Blob, size = THUMB_SIZE): Promise<Blob> {
+  return reencode(blob, 0.86, size);
+}
+
+/** Longest side of an image, in pixels (0 if it can't be read). */
+export async function longestSide(blob: Blob): Promise<number> {
+  try {
+    const b = await createImageBitmap(blob);
+    const n = Math.max(b.width, b.height);
+    b.close();
+    return n;
+  } catch {
+    return 0;
+  }
 }
 
 export function fullCorners(w: number, h: number): Corners {
