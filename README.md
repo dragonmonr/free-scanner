@@ -1,5 +1,7 @@
 # Free Scanner
 
+**Live:** https://free-scanner.chansj4.workers.dev
+
 A document scanner that runs entirely in your phone's browser. Take a photo of a page and it finds the edges, flattens it, and cleans it up so it looks like it came out of a flatbed scanner. Then you can read the text off it or save it as a PDF.
 
 There's no account, no server and no paid API. Photos are processed on your phone and saved in your browser's storage. The site's security policy also stops the browser from sending data anywhere except back to this site.
