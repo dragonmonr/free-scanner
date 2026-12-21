@@ -576,6 +576,7 @@ function applyFilter(
   filter: FilterMode,
   brightness: number,
   contrast: number,
+  flatGrey?: any,
 ) {
   // Work in RGB / grey so brightness and contrast never touch the alpha channel.
   let work: any;
@@ -610,26 +611,23 @@ function applyFilter(
     fixRim(cv, work);
   } else {
     // Black & white
-    const gray = pool.add(new cv.Mat());
-    cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
-    const flat = flattenChannel(cv, pool, gray);
-    // Here brightness and contrast move the ink/paper cut-off instead of
-    // greying the result, which is what you want from a B&W scan.
-    if (brightness !== 0 || contrast !== 0) {
-      const a = 1 + contrast / 100;
-      flat.convertTo(flat, -1, a, brightness * 1.28 + 128 * (1 - a));
-    }
+    const flat = flatGrey ? pool.add(flatGrey.clone()) : bwBase(cv, pool, rgba);
+    // In B&W, Brightness moves the ink/paper cut-off (higher = more white,
+    // lighter strokes) and Contrast sets how crisp letter edges are. Shifting
+    // the picture's brightness wouldn't work: the cut-offs follow it.
+    const shift = brightness * 0.6;
     // 1. Global cut-off: fills thick strokes and bold text solidly.
     const global = pool.add(new cv.Mat());
-    cv.threshold(flat, global, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
+    const otsu = cv.threshold(flat, global, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
+    if (shift !== 0) cv.threshold(flat, global, Math.max(1, Math.min(254, otsu - shift)), 255, cv.THRESH_BINARY);
     // 2. Local cut-off: keeps faint and thin text that the global one misses...
     let block = Math.round(Math.max(flat.cols, flat.rows) / 60);
     block = Math.max(11, block | 1);
     const local = pool.add(new cv.Mat());
-    cv.adaptiveThreshold(flat, local, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, block, 9);
+    cv.adaptiveThreshold(flat, local, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, block, Math.max(1, 9 + brightness * 0.15));
     // ...but only where the pixel is clearly darker than paper, so blank areas stay clean.
     const paper = pool.add(new cv.Mat());
-    cv.threshold(flat, paper, 228, 255, cv.THRESH_BINARY);
+    cv.threshold(flat, paper, Math.max(120, Math.min(250, 228 - shift)), 255, cv.THRESH_BINARY);
     cv.bitwise_or(local, paper, local);
     work = pool.add(new cv.Mat());
     cv.bitwise_and(global, local, work);
@@ -638,7 +636,8 @@ function applyFilter(
     // Soften the hard 0/255 step by a hair and then tighten it again, which
     // gives letters smooth, crisp edges instead of jagged pixel stairs.
     cv.GaussianBlur(work, work, new cv.Size(0, 0), 0.8);
-    work.convertTo(work, -1, 2, -128);
+    const edge = Math.max(1.2, 2 + contrast / 30);
+    work.convertTo(work, -1, edge, 128 * (1 - edge));
     // Clear specks hugging the very edge (left over from the table's edge).
     const e = Math.max(2, Math.round(Math.max(work.cols, work.rows) * 0.006));
     const white = new cv.Scalar(255);
@@ -675,6 +674,13 @@ function rotate(cv: CV, pool: Pool, m: any, rotation: number) {
 
 function toImageData(m: any): ImageData {
   return new ImageData(new Uint8ClampedArray(m.data), m.cols, m.rows);
+}
+
+// Greyscale page with shadows removed: the starting point for B&W.
+function bwBase(cv: CV, pool: Pool, rgba: any) {
+  const gray = pool.add(new cv.Mat());
+  cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
+  return flattenChannel(cv, pool, gray);
 }
 
 // The last cleaned-up preview page, reused while sliders move.
@@ -721,6 +727,16 @@ async function handle(req: WorkerRequest): Promise<{ result: unknown; transfer: 
           cached = { id, mat: base.clone() };
         }
         filtered = adjustLight(cv, pool, cached.mat, req.brightness, req.contrast);
+      } else if (req.key) {
+        // B&W: brightness moves the ink cut-off, so keep the step before it.
+        const id = `${req.key}|bw`;
+        if (!cached || cached.id !== id) {
+          cached?.mat.delete();
+          cached = null;
+          const src = pool.add(cv.matFromImageData(req.image));
+          cached = { id, mat: bwBase(cv, pool, src).clone() };
+        }
+        filtered = applyFilter(cv, pool, cached.mat, 'bw', req.brightness, req.contrast, cached.mat);
       } else {
         const src = pool.add(cv.matFromImageData(req.image));
         filtered = applyFilter(cv, pool, src, req.filter, req.brightness, req.contrast);
