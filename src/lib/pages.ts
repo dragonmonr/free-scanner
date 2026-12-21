@@ -1,6 +1,6 @@
 // Turns a photo plus edit settings into a finished page.
-import { DETECT_SIZE, MAX_SOURCE_SIZE } from '../config';
-import { detectCorners, processPage } from './cvClient';
+import { DETECT_SIZE, MAX_SOURCE_SIZE, REFINE_SIZE } from '../config';
+import { detectCorners, processPage, refineCorners } from './cvClient';
 import { blobToImageData, fullCorners, imageDataToBlob, loadPhoto, makeThumb, scaleCorners, uid } from './image';
 import type { Corners, Page, PageEdit } from './types';
 
@@ -28,7 +28,13 @@ export async function findPage(source: Blob, width: number, height: number) {
   try {
     const small = await blobToImageData(source, DETECT_SIZE);
     const found = await detectCorners(small);
-    if (found) return { corners: scaleCorners(found, width / small.width), detected: true };
+    if (found) {
+      // Fine-tune on a bigger copy so the edges line up with the paper exactly.
+      const big = await blobToImageData(source, REFINE_SIZE);
+      const rough = scaleCorners(found, big.width / small.width);
+      const exact = await refineCorners(big, rough).catch(() => rough);
+      return { corners: scaleCorners(exact, width / big.width), detected: true };
+    }
   } catch (e) {
     console.warn('Page detection failed', e);
   }

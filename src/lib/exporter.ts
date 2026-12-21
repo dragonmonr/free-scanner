@@ -1,8 +1,8 @@
 // Builds PDFs and JPGs from the finished pages. Nothing is added to the pages:
 // no watermark, logo, footer or "scanned by" text, and no app name in the PDF's
 // hidden metadata either.
-import { PDFDocument } from 'pdf-lib';
-import { reencode } from './image';
+import { PDFDocument, rgb } from 'pdf-lib';
+import { edgeColor, reencode } from './image';
 import type { Page } from './types';
 
 export type PageSize = 'a4' | 'fit';
@@ -45,7 +45,15 @@ export async function buildPdf(
       const s = Math.min(pw / img.width, ph / img.height);
       const w = img.width * s;
       const h = img.height * s;
-      pdf.addPage([pw, ph]).drawImage(img, { x: (pw - w) / 2, y: (ph - h) / 2, width: w, height: h });
+      const page = pdf.addPage([pw, ph]);
+      // Fill the empty space with the scan's own paper colour, taken from the
+      // edges that face it, so there's no visible rectangle around the scan.
+      const gapIsTopBottom = ph - h > pw - w;
+      if (Math.max(ph - h, pw - w) > 0.5) {
+        const c = await edgeColor(p.output, gapIsTopBottom ? 'tb' : 'lr');
+        page.drawRectangle({ x: 0, y: 0, width: pw, height: ph, color: rgb(c.r, c.g, c.b) });
+      }
+      page.drawImage(img, { x: (pw - w) / 2, y: (ph - h) / 2, width: w, height: h });
     }
     onProgress?.(i + 1, pages.length);
   }

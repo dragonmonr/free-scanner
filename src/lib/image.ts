@@ -126,3 +126,31 @@ export function uid(): string {
   if ('randomUUID' in crypto) return crypto.randomUUID();
   return Math.random().toString(36).slice(2) + Date.now().toString(36);
 }
+
+/**
+ * The colour of the paper along a page's edges (0..1 RGB). Used to fill the
+ * space around a scan on an A4 page so it blends in with no visible border.
+ * Pass which edges touch the empty space: 'tb' (top and bottom) or 'lr'.
+ */
+export async function edgeColor(blob: Blob, edges: 'tb' | 'lr'): Promise<{ r: number; g: number; b: number }> {
+  const data = await blobToImageData(blob, 400);
+  const { width: w, height: h, data: d } = data;
+  const band = Math.max(1, Math.round((edges === 'tb' ? h : w) * 0.015));
+  const rs: number[] = [];
+  const gs: number[] = [];
+  const bs: number[] = [];
+  const take = (x: number, y: number) => {
+    const i = (y * w + x) * 4;
+    rs.push(d[i]);
+    gs.push(d[i + 1]);
+    bs.push(d[i + 2]);
+  };
+  if (edges === 'tb') {
+    for (let y = 0; y < band; y++) for (let x = 0; x < w; x++) (take(x, y), take(x, h - 1 - y));
+  } else {
+    for (let x = 0; x < band; x++) for (let y = 0; y < h; y++) (take(x, y), take(w - 1 - x, y));
+  }
+  // Median ignores the odd dark mark (a line of text running to the edge).
+  const med = (a: number[]) => a.sort((p, q) => p - q)[Math.floor(a.length / 2)] / 255;
+  return { r: med(rs), g: med(gs), b: med(bs) };
+}

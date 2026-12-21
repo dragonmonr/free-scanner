@@ -181,6 +181,60 @@ function collectQuads(cv: CV, bin: any, imgArea: number, mode: number, found: Ca
   }
 }
 
+// How convincing a shape's outline is: samples points along each side and
+// compares the brightness just inside with just outside. Paper edges show a
+// clear step nearly everywhere; random shapes in the background don't.
+function outlineScore(gray: any, q: Corners): number {
+  const w = gray.cols;
+  const h = gray.rows;
+  const data: Uint8Array = gray.data;
+  const at = (x: number, y: number) => {
+    const xi = Math.min(w - 1, Math.max(0, Math.round(x)));
+    const yi = Math.min(h - 1, Math.max(0, Math.round(y)));
+    return data[yi * w + xi];
+  };
+  const cx = (q[0].x + q[1].x + q[2].x + q[3].x) / 4;
+  const cy = (q[0].y + q[1].y + q[2].y + q[3].y) / 4;
+  const d = Math.max(3, Math.max(w, h) * 0.012);
+  let strong = 0;
+  let total = 0;
+  const steps: number[] = [];
+  for (let i = 0; i < 4; i++) {
+    const a = q[i];
+    const b = q[(i + 1) % 4];
+    const len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+    let nx = -(b.y - a.y) / len;
+    let ny = (b.x - a.x) / len;
+    // Make the normal point inward.
+    const mx = (a.x + b.x) / 2;
+    const my = (a.y + b.y) / 2;
+    if ((cx - mx) * nx + (cy - my) * ny < 0) {
+      nx = -nx;
+      ny = -ny;
+    }
+    for (let k = 1; k < 24; k++) {
+      const t = k / 24;
+      const x = a.x + (b.x - a.x) * t;
+      const y = a.y + (b.y - a.y) * t;
+      const ox = x - nx * d;
+      const oy = y - ny * d;
+      if (ox < 0 || oy < 0 || ox >= w || oy >= h) continue;
+      const step = at(x + nx * d, y + ny * d) - at(ox, oy);
+      steps.push(step);
+      total++;
+      if (Math.abs(step) > 14) strong++;
+    }
+  }
+  if (total < 20) return 0;
+  steps.sort((x, y) => x - y);
+  const median = steps[steps.length >> 1];
+  const support = strong / total;
+  // Paper is normally lighter than what it lies on; a darker inside still
+  // counts, a little less.
+  const contrast = Math.min(1, Math.abs(median) / 35) * (median >= 0 ? 1 : 0.7);
+  return support * support * (0.3 + 0.7 * contrast);
+}
+
 function detect(cv: CV, img: ImageData): Corners | null {
   const pool = new Pool();
   try {
@@ -225,30 +279,168 @@ function detect(cv: CV, img: ImageData): Corners | null {
     collectQuads(cv, lowSat, area, cv.RETR_EXTERNAL, found);
 
     if (!found.length) return null;
-    found.sort((a, b) => b.area - a.area);
-    return found[0].quad;
+    // Biggest isn't always right (a desk mat or a shadow can make a big
+    // 4-sided shape too). Score each shape by how clearly its outline shows a
+    // change from inside to outside all the way round, then by its size.
+    let best: Candidate | null = null;
+    let bestScore = 0;
+    for (const f of found) {
+      const s = outlineScore(blur, f.quad) * Math.sqrt(f.area / area);
+      if (s > bestScore) {
+        bestScore = s;
+        best = f;
+      }
+    }
+    return best && bestScore > 0.08 ? best.quad : null;
   } finally {
     pool.free();
   }
 }
 
-function outputSize(c: Corners, maxSize: number) {
+// ---------- Corner refinement ----------
+// Detection runs on a small copy of the photo, so its corners can be a few
+// pixels off. Here each side is fitted to the paper's real edge on a larger
+// copy: we look across the rough side for the strongest brightness change,
+// fit a straight line through those points (ignoring outliers), and take
+// where neighbouring lines cross as the new corners.
+
+interface Line {
+  px: number;
+  py: number;
+  dx: number;
+  dy: number;
+}
+
+function fitLine(pts: Pt[]): Line | null {
+  if (pts.length < 6) return null;
+  let use = pts;
+  let line: Line | null = null;
+  for (let round = 0; round < 3; round++) {
+    const n = use.length;
+    const mx = use.reduce((s, p) => s + p.x, 0) / n;
+    const my = use.reduce((s, p) => s + p.y, 0) / n;
+    let sxx = 0;
+    let syy = 0;
+    let sxy = 0;
+    for (const p of use) {
+      sxx += (p.x - mx) ** 2;
+      syy += (p.y - my) ** 2;
+      sxy += (p.x - mx) * (p.y - my);
+    }
+    const ang = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+    line = { px: mx, py: my, dx: Math.cos(ang), dy: Math.sin(ang) };
+    // Drop the 25% of points furthest from the line and fit again.
+    const l = line;
+    const dist = (p: Pt) => Math.abs((p.x - l.px) * l.dy - (p.y - l.py) * l.dx);
+    const sorted = [...use].sort((a, b) => dist(a) - dist(b));
+    const keep = sorted.slice(0, Math.max(6, Math.floor(sorted.length * 0.75)));
+    if (keep.length === use.length) break;
+    use = keep;
+  }
+  return line;
+}
+
+function intersect(a: Line, b: Line): Pt | null {
+  const den = a.dx * b.dy - a.dy * b.dx;
+  if (Math.abs(den) < 1e-6) return null;
+  const t = ((b.px - a.px) * b.dy - (b.py - a.py) * b.dx) / den;
+  return { x: a.px + t * a.dx, y: a.py + t * a.dy };
+}
+
+function refine(cv: CV, img: ImageData, q: Corners): Corners {
+  const pool = new Pool();
+  try {
+    const src = pool.add(cv.matFromImageData(img));
+    const gray = pool.add(new cv.Mat());
+    cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+    cv.GaussianBlur(gray, gray, new cv.Size(5, 5), 0);
+    const g: Uint8Array = gray.data;
+    const W = gray.cols;
+    const H = gray.rows;
+    const at = (x: number, y: number) => {
+      // bilinear sample, clamped to the image
+      x = Math.min(Math.max(x, 0), W - 1.001);
+      y = Math.min(Math.max(y, 0), H - 1.001);
+      const x0 = Math.floor(x);
+      const y0 = Math.floor(y);
+      const fx = x - x0;
+      const fy = y - y0;
+      const i = y0 * W + x0;
+      return (g[i] * (1 - fx) + g[i + 1] * fx) * (1 - fy) + (g[i + W] * (1 - fx) + g[i + W + 1] * fx) * fy;
+    };
+    const R = Math.max(6, Math.round(Math.max(W, H) * 0.02));
+    const cx = (q[0].x + q[1].x + q[2].x + q[3].x) / 4;
+    const cy = (q[0].y + q[1].y + q[2].y + q[3].y) / 4;
+    const lines: (Line | null)[] = [];
+    for (let i = 0; i < 4; i++) {
+      const a = q[i];
+      const b = q[(i + 1) % 4];
+      const len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+      let nx = -(b.y - a.y) / len;
+      let ny = (b.x - a.x) / len;
+      // normal points away from the middle of the page
+      if (((a.x + b.x) / 2 - cx) * nx + ((a.y + b.y) / 2 - cy) * ny < 0) {
+        nx = -nx;
+        ny = -ny;
+      }
+      const pts: Pt[] = [];
+      const samples = 48;
+      for (let k = 0; k <= samples; k++) {
+        const t = 0.08 + (0.84 * k) / samples; // stay away from the corners
+        const x = a.x + (b.x - a.x) * t;
+        const y = a.y + (b.y - a.y) * t;
+        // Paper is inside, background outside: find the strongest change along the normal.
+        let best = 0;
+        let bestS = 0;
+        for (let s2 = -R; s2 <= R; s2++) {
+          const diff = at(x + (s2 - 1.5) * nx, y + (s2 - 1.5) * ny) - at(x + (s2 + 1.5) * nx, y + (s2 + 1.5) * ny);
+          const mag = Math.abs(diff);
+          if (mag > best) {
+            best = mag;
+            bestS = s2;
+          }
+        }
+        if (best >= 14) pts.push({ x: x + bestS * nx, y: y + bestS * ny });
+      }
+      lines.push(fitLine(pts));
+    }
+    const out = q.map((p) => ({ ...p })) as Corners;
+    for (let i = 0; i < 4; i++) {
+      // corner i sits between side i-1 and side i
+      const l1 = lines[(i + 3) % 4];
+      const l2 = lines[i];
+      if (!l1 || !l2) continue;
+      const p = intersect(l1, l2);
+      if (p && Math.hypot(p.x - q[i].x, p.y - q[i].y) <= R * 1.5) out[i] = p;
+    }
+    return isConvexQuad(out) ? out : q;
+  } finally {
+    pool.free();
+  }
+}
+
+function outputSize(c: Corners, maxSize: number, minSize = 0) {
   const [tl, tr, br, bl] = c;
   let w = Math.max(dist(tl, tr), dist(bl, br));
   let h = Math.max(dist(tl, bl), dist(tr, br));
-  const scale = Math.min(1, maxSize / Math.max(w, h));
+  const long = Math.max(w, h);
+  // A page that filled only part of the photo comes out small. Give it more
+  // pixels (up to double) so text edges stay smooth after cleanup, instead of
+  // turning into visible steps.
+  const grow = minSize > long ? Math.min(2, minSize / long) : 1;
+  const scale = Math.min(grow, maxSize / long);
   w = Math.max(16, Math.round(w * scale));
   h = Math.max(16, Math.round(h * scale));
   return { w, h };
 }
 
-function warp(cv: CV, pool: Pool, src: any, c: Corners, maxSize: number) {
-  const { w, h } = outputSize(c, maxSize);
+function warp(cv: CV, pool: Pool, src: any, c: Corners, maxSize: number, minSize = 0) {
+  const { w, h } = outputSize(c, maxSize, minSize);
   const from = pool.add(
     cv.matFromArray(4, 1, cv.CV_32FC2, [c[0].x, c[0].y, c[1].x, c[1].y, c[2].x, c[2].y, c[3].x, c[3].y]),
   );
   // Trim a hair off each side so a sliver of table never shows at the edges.
-  const m = Math.max(w, h) * 0.004;
+  const m = Math.max(w, h) * 0.002;
   const to = pool.add(cv.matFromArray(4, 1, cv.CV_32FC2, [-m, -m, w + m, -m, w + m, h + m, -m, h + m]));
   const M = pool.add(cv.getPerspectiveTransform(from, to));
   const out = pool.add(new cv.Mat());
@@ -259,12 +451,15 @@ function warp(cv: CV, pool: Pool, src: any, c: Corners, maxSize: number) {
 // Estimates the paper colour under the text (including shadows) and divides
 // it out, so the paper becomes evenly white while the ink stays dark.
 function flattenChannel(cv: CV, pool: Pool, ch: any) {
-  const scale = Math.min(1, 512 / Math.max(ch.cols, ch.rows));
+  const scale = Math.min(1, 600 / Math.max(ch.cols, ch.rows));
   const small = pool.add(new cv.Mat());
   cv.resize(ch, small, new cv.Size(0, 0), scale, scale, cv.INTER_AREA);
-  const k = pool.add(cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(5, 5)));
+  // Remove the ink (grow the paper over it), then smooth so shadows fade out
+  // gradually instead of leaving blotches.
+  const k = pool.add(cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(7, 7)));
   cv.dilate(small, small, k, new cv.Point(-1, -1), 2);
-  cv.medianBlur(small, small, 15);
+  cv.medianBlur(small, small, 21);
+  cv.GaussianBlur(small, small, new cv.Size(0, 0), 6);
   const bg = pool.add(new cv.Mat());
   cv.resize(small, bg, new cv.Size(ch.cols, ch.rows), 0, 0, cv.INTER_LINEAR);
   const out = pool.add(new cv.Mat());
@@ -272,15 +467,106 @@ function flattenChannel(cv: CV, pool: Pool, ch: any) {
   return out;
 }
 
-function levels(m: any, strength: number) {
-  // Pushes everything that isn't paper-white darker: out = 255 - (255 - in) * strength
-  m.convertTo(m, -1, strength, 255 * (1 - strength));
+// Tone curve for scans: anything at or above `white` becomes pure paper white
+// (which also hides grain on the paper), and darker tones are deepened gently
+// so text gets crisper without looking burnt or blotchy.
+const lutCache = new Map<string, any>();
+function paperCurve(cv: CV, m: any, white: number, gamma: number) {
+  const id = `${white}:${gamma}`;
+  let lut = lutCache.get(id);
+  if (!lut) {
+    const v: number[] = [];
+    for (let i = 0; i < 256; i++) v.push(i >= white ? 255 : Math.round(255 * Math.pow(i / white, gamma)));
+    lut = cv.matFromArray(1, 256, cv.CV_8UC1, v);
+    lutCache.set(id, lut);
+  }
+  cv.LUT(m, lut, m);
 }
 
-function sharpen(cv: CV, pool: Pool, m: any, amount: number) {
+// Paints over thin dark strips along the page edges (bits of table that
+// slipped inside the corners) using the nearest clean row or column.
+function cleanEdges(m: any) {
+  const w = m.cols;
+  const h = m.rows;
+  const c = m.channels();
+  const d: Uint8Array = m.data;
+  const lum = (i: number) => (c === 1 ? d[i] : (d[i] + d[i + 1] + d[i + 2]) / 3);
+  const rowMean = (y: number) => {
+    let s = 0;
+    for (let x = 0; x < w; x += 2) s += lum((y * w + x) * c);
+    return s / Math.ceil(w / 2);
+  };
+  const colMean = (x: number) => {
+    let s = 0;
+    for (let y = 0; y < h; y += 2) s += lum((y * w + x) * c);
+    return s / Math.ceil(h / 2);
+  };
+  // Typical paper brightness, from the middle of the page.
+  const mids: number[] = [];
+  for (let y = Math.floor(h * 0.2); y < h * 0.8; y += Math.max(1, Math.floor(h / 40))) mids.push(rowMean(y));
+  mids.sort((a, b) => a - b);
+  const paper = mids[Math.floor(mids.length * 0.75)] ?? 255;
+  const dark = (v: number) => v < paper - 35;
+  const bandY = Math.max(2, Math.round(h * 0.025));
+  const bandX = Math.max(2, Math.round(w * 0.025));
+  // top / bottom
+  for (const [start, step] of [
+    [0, 1],
+    [h - 1, -1],
+  ]) {
+    let k = 0;
+    while (k < bandY && dark(rowMean(start + step * k))) k++;
+    if (k > 0 && k < bandY) {
+      const src = (start + step * k) * w * c;
+      for (let j = 0; j < k; j++) d.copyWithin((start + step * j) * w * c, src, src + w * c);
+    }
+  }
+  // left / right
+  for (const [start, step] of [
+    [0, 1],
+    [w - 1, -1],
+  ]) {
+    let k = 0;
+    while (k < bandX && dark(colMean(start + step * k))) k++;
+    if (k > 0 && k < bandX) {
+      const sx = start + step * k;
+      for (let y = 0; y < h; y++) {
+        const row = y * w * c;
+        for (let j = 0; j < k; j++) {
+          const dx = start + step * j;
+          for (let ch = 0; ch < c; ch++) d[row + dx * c + ch] = d[row + sx * c + ch];
+        }
+      }
+    }
+  }
+}
+
+function sharpen(cv: CV, pool: Pool, m: any, amount: number, sigma = 1.0) {
   const blur = pool.add(new cv.Mat());
-  cv.GaussianBlur(m, blur, new cv.Size(0, 0), 1.1);
+  cv.GaussianBlur(m, blur, new cv.Size(0, 0), sigma);
   cv.addWeighted(m, 1 + amount, blur, -amount, 0, m);
+}
+
+// Replaces the outermost few pixels with the paper just inside them. Warping
+// can leave a thin dark rim there from the table.
+function fixRim(cv: CV, m: any) {
+  const n = Math.max(2, Math.round(Math.max(m.cols, m.rows) * 0.002));
+  if (m.cols <= n * 4 || m.rows <= n * 4) return;
+  const copy = (sx: number, sy: number, w: number, h: number, dx: number, dy: number) => {
+    const src = m.roi(new cv.Rect(sx, sy, w, h));
+    const dst = m.roi(new cv.Rect(dx, dy, w, h));
+    src.copyTo(dst);
+    src.delete();
+    dst.delete();
+  };
+  for (let i = 0; i < n; i++) {
+    copy(0, n, m.cols, 1, 0, i);
+    copy(0, m.rows - n - 1, m.cols, 1, 0, m.rows - 1 - i);
+  }
+  for (let i = 0; i < n; i++) {
+    copy(n, 0, 1, m.rows, i, 0);
+    copy(m.cols - n - 1, 0, 1, m.rows, m.cols - 1 - i, 0);
+  }
 }
 
 function applyFilter(
@@ -297,8 +583,14 @@ function applyFilter(
     work = pool.add(new cv.Mat());
     cv.cvtColor(rgba, work, cv.COLOR_RGBA2RGB);
   } else if (filter === 'grey') {
-    work = pool.add(new cv.Mat());
-    cv.cvtColor(rgba, work, cv.COLOR_RGBA2GRAY);
+    // A clean greyscale scan: shadows evened out, paper white, ink kept natural.
+    const gray = pool.add(new cv.Mat());
+    cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
+    work = flattenChannel(cv, pool, gray);
+    paperCurve(cv, work, 238, 1.25);
+    sharpen(cv, pool, work, 0.3);
+    cleanEdges(work);
+    fixRim(cv, work);
   } else if (filter === 'enhance') {
     const rgb = pool.add(new cv.Mat());
     cv.cvtColor(rgba, rgb, cv.COLOR_RGBA2RGB);
@@ -312,8 +604,10 @@ function applyFilter(
     }
     work = pool.add(new cv.Mat());
     cv.merge(flat, work);
-    levels(work, 1.45);
-    sharpen(cv, pool, work, 0.7);
+    paperCurve(cv, work, 236, 1.35);
+    sharpen(cv, pool, work, 0.35);
+    cleanEdges(work);
+    fixRim(cv, work);
   } else {
     // Black & white
     const gray = pool.add(new cv.Mat());
@@ -340,6 +634,18 @@ function applyFilter(
     work = pool.add(new cv.Mat());
     cv.bitwise_and(global, local, work);
     if (Math.max(work.cols, work.rows) > 1600) cv.medianBlur(work, work, 3);
+    cleanEdges(work);
+    // Soften the hard 0/255 step by a hair and then tighten it again, which
+    // gives letters smooth, crisp edges instead of jagged pixel stairs.
+    cv.GaussianBlur(work, work, new cv.Size(0, 0), 0.8);
+    work.convertTo(work, -1, 2, -128);
+    // Clear specks hugging the very edge (left over from the table's edge).
+    const e = Math.max(2, Math.round(Math.max(work.cols, work.rows) * 0.006));
+    const white = new cv.Scalar(255);
+    cv.rectangle(work, new cv.Point(0, 0), new cv.Point(work.cols - 1, e - 1), white, -1);
+    cv.rectangle(work, new cv.Point(0, work.rows - e), new cv.Point(work.cols - 1, work.rows - 1), white, -1);
+    cv.rectangle(work, new cv.Point(0, 0), new cv.Point(e - 1, work.rows - 1), white, -1);
+    cv.rectangle(work, new cv.Point(work.cols - e, 0), new cv.Point(work.cols - 1, work.rows - 1), white, -1);
     return toRgba(cv, pool, work);
   }
 
@@ -378,6 +684,9 @@ async function handle(req: WorkerRequest): Promise<{ result: unknown; transfer: 
   if (req.type === 'detect') {
     return { result: detect(cv, req.image), transfer: [] };
   }
+  if (req.type === 'refine') {
+    return { result: refine(cv, req.image, req.corners), transfer: [] };
+  }
 
   const pool = new Pool();
   try {
@@ -394,7 +703,7 @@ async function handle(req: WorkerRequest): Promise<{ result: unknown; transfer: 
     }
     if (req.type === 'process') {
       const src = pool.add(cv.matFromImageData(req.image));
-      const flat = warp(cv, pool, src, req.corners, req.maxSize);
+      const flat = warp(cv, pool, src, req.corners, req.maxSize, Math.min(req.maxSize, 2400));
       const filtered = applyFilter(cv, pool, flat, req.filter, req.brightness, req.contrast);
       const out = toImageData(rotate(cv, pool, filtered, req.rotation));
       return { result: out, transfer: [out.data.buffer] };

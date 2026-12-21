@@ -161,3 +161,23 @@ export const EmptyArt = () => (
     />
   </svg>
 );
+
+export const IconShield = (p: P) => (
+  <Svg {...p}>
+    <path d="M12 3l7 3v5.5c0 4.4-3 8.2-7 9.5-4-1.3-7-5.1-7-9.5V6l7-3z" />
+    <path d="M9 12l2 2 4-4" />
+  </Svg>
+);
+
+export const IconLock = (p: P) => (
+  <Svg {...p}>
+    <rect x="5" y="10.5" width="14" height="10" rx="2.5" />
+    <path d="M8 10.5V8a4 4 0 0 1 8 0v2.5" />
+  </Svg>
+);
+
+export const IconTorch = (p: P) => (
+  <Svg {...p}>
+    <path d="M13 2 5 13h6l-1 9 8-11h-6l1-9z" />
+  </Svg>
+);

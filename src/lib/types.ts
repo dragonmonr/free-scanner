@@ -52,6 +52,7 @@ export interface DocSummary {
 export type WorkerRequest =
   | { type: 'init' }
   | { type: 'detect'; image: ImageData }
+  | { type: 'refine'; image: ImageData; corners: Corners }
   | { type: 'warp'; image: ImageData; corners: Corners; maxSize: number }
   | {
       type: 'filter';

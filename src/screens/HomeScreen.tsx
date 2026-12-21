@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from 'react';
-import { EmptyArt, IconEdit, IconImage, IconMore, IconScan, IconTrash } from '../components/Icons';
+import { EmptyArt, IconEdit, IconImage, IconLock, IconMore, IconScan, IconShield, IconTrash } from '../components/Icons';
 import { ConfirmSheet, RenameSheet, Sheet } from '../components/Sheet';
 import { Thumb } from '../components/Thumb';
 import { APP_NAME } from '../config';
@@ -13,6 +13,9 @@ interface Props {
   onOpen: (id: string) => void;
   onRename: (id: string, name: string) => void;
   onDelete: (id: string) => void;
+  onSecurity: () => void;
+  lockOn: boolean;
+  onLockNow: () => void;
 }
 
 const dateFmt = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
@@ -25,7 +28,7 @@ function when(ts: number) {
   return dateFmt.format(d);
 }
 
-export default function HomeScreen({ docs, error, onScan, onImport, onOpen, onRename, onDelete }: Props) {
+export default function HomeScreen({ docs, error, onScan, onImport, onOpen, onRename, onDelete, onSecurity, lockOn, onLockNow }: Props) {
   const [q, setQ] = useState('');
   const [menu, setMenu] = useState<DocSummary | null>(null);
   const [renaming, setRenaming] = useState<DocSummary | null>(null);
@@ -45,6 +48,14 @@ export default function HomeScreen({ docs, error, onScan, onImport, onOpen, onRe
           <img src="/icons/icon.svg" alt="" />
           <h1>{APP_NAME}</h1>
         </div>
+        {lockOn && (
+          <button className="icon-btn" onClick={onLockNow} aria-label="Lock now">
+            <IconLock />
+          </button>
+        )}
+        <button className="icon-btn" onClick={onSecurity} aria-label="Privacy and security">
+          <IconShield />
+        </button>
       </div>
 
       <div className="home-scroll">

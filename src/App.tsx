@@ -1,7 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Busy, Toast, type ToastMsg } from './components/Status';
 import { warmUp } from './lib/cvClient';
-import { askForPersistentStorage, deleteDoc, listDocs, loadDoc, renameDoc, saveDoc } from './lib/db';
+import {
+  askForPersistentStorage,
+  deleteDoc,
+  deleteEverything,
+  isLockEnabled,
+  isUnlocked,
+  listDocs,
+  loadDoc,
+  lock,
+  renameDoc,
+  saveDoc,
+} from './lib/db';
 import { uid } from './lib/image';
 import { draftFromFile, draftFromPage, renderDraft, type Draft } from './lib/pages';
 import type { DocSummary, Page, ScanDoc } from './lib/types';
@@ -11,7 +22,9 @@ import CropScreen from './screens/CropScreen';
 import DocumentScreen from './screens/DocumentScreen';
 import ExportSheet from './screens/ExportSheet';
 import HomeScreen from './screens/HomeScreen';
+import LockScreen from './screens/LockScreen';
 import OcrScreen from './screens/OcrScreen';
+import SecurityScreen, { autoLockSeconds } from './screens/SecurityScreen';
 
 type View =
   | { name: 'home' }
@@ -19,7 +32,8 @@ type View =
   | { name: 'crop'; draft: Draft }
   | { name: 'adjust'; draft: Draft }
   | { name: 'document' }
-  | { name: 'ocr' };
+  | { name: 'ocr' }
+  | { name: 'security' };
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
@@ -48,6 +62,9 @@ export default function App() {
   const [toast, setToast] = useState<ToastMsg | null>(null);
 
   const say = useCallback((text: string, error = false) => setToast({ id: Date.now(), text, error }), []);
+  // null while we check whether App lock is on
+  const [lockOn, setLockOn] = useState<boolean | null>(null);
+  const [locked, setLocked] = useState(false);
 
   const refreshLibrary = useCallback(async () => {
     try {
@@ -60,7 +77,17 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    refreshLibrary();
+    isLockEnabled()
+      .then((on) => {
+        setLockOn(on);
+        if (on && !isUnlocked()) setLocked(true);
+        else refreshLibrary();
+      })
+      .catch((e) => {
+        setLockOn(false);
+        setLibError(errorText(e, "Couldn't open your saved documents."));
+        setDocs([]);
+      });
     // Load the scanner engine in the background so the first scan is quick.
     warmUp().catch(() =>
       say("The scanner engine didn't load. Check your internet connection and reload the page.", true),
@@ -100,6 +127,8 @@ export default function App() {
         return v.draft.pageId ? { name: 'document' } : { name: 'camera' };
       case 'adjust':
         return { name: 'crop', draft: v.draft };
+      case 'security':
+        return { name: 'home' };
       case 'ocr':
         return { name: 'document' };
       default:
@@ -151,6 +180,57 @@ export default function App() {
 
   const exportingRef = useRef(exporting);
   exportingRef.current = exporting;
+
+  // ---------- App lock ----------
+  const lockNow = useCallback(() => {
+    lock();
+    setExporting(false);
+    setDoc(null);
+    setDocs(null);
+    setBusy(null);
+    go({ name: 'home' });
+    setLocked(true);
+  }, [go]);
+
+  const lockOnRef = useRef(lockOn);
+  lockOnRef.current = lockOn;
+  useEffect(() => {
+    let hiddenAt = 0;
+    const onVis = () => {
+      if (!lockOnRef.current) {
+        document.body.classList.remove('concealed');
+        return;
+      }
+      if (document.hidden) {
+        document.body.classList.add('concealed');
+        hiddenAt = Date.now();
+        if (autoLockSeconds() === 0) lockNow();
+      } else {
+        document.body.classList.remove('concealed');
+        if (hiddenAt && Date.now() - hiddenAt >= autoLockSeconds() * 1000) lockNow();
+        hiddenAt = 0;
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, [lockNow]);
+
+  async function eraseEverything() {
+    setBusy('Deleting your data…');
+    try {
+      await deleteEverything();
+      setDoc(null);
+      setLockOn(false);
+      setLocked(false);
+      go({ name: 'home' });
+      await refreshLibrary();
+      say('All your data was deleted from this device');
+    } catch (e) {
+      say(errorText(e, "Couldn't delete everything. Try clearing this site's data in your browser settings."), true);
+    } finally {
+      setBusy(null);
+    }
+  }
 
   // ---------- Adding pages ----------
   async function openPhoto(file: Blob) {
@@ -283,6 +363,9 @@ export default function App() {
           onOpen={openDoc}
           onRename={rename}
           onDelete={removeDoc}
+          onSecurity={() => go({ name: 'security' })}
+          lockOn={!!lockOn}
+          onLockNow={lockNow}
         />
       )}
 
@@ -334,6 +417,29 @@ export default function App() {
       {view.name === 'ocr' && doc && <OcrScreen doc={doc} onBack={back} onTextChange={onTextChange} say={say} />}
 
       {exporting && doc && <ExportSheet doc={doc} onClose={() => setExporting(false)} say={say} />}
+
+      {view.name === 'security' && (
+        <SecurityScreen
+          lockOn={!!lockOn}
+          onBack={back}
+          onLockChanged={(on) => {
+            setLockOn(on);
+            refreshLibrary();
+          }}
+          onEraseAll={eraseEverything}
+          say={say}
+        />
+      )}
+
+      {locked && (
+        <LockScreen
+          onUnlocked={() => {
+            setLocked(false);
+            refreshLibrary();
+          }}
+          onErase={eraseEverything}
+        />
+      )}
 
       {busy && <Busy label={busy} />}
       {toast && <Toast key={toast.id} msg={toast} onDone={() => setToast(null)} />}
