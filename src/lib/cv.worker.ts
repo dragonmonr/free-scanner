@@ -3,9 +3,15 @@
 // screen never freezes. Pixels come in as ImageData and go back as ImageData;
 // nothing is ever sent over the network.
 
-import type { Corners, FilterMode, Pt, WorkerRequest } from './types';
+// This file must stay a plain script (no import/export statements) so it runs as
+// a classic worker, which is what lets it load OpenCV with importScripts().
+type Pt = import('./types').Pt;
+type Corners = import('./types').Corners;
+type FilterMode = import('./types').FilterMode;
+type WorkerRequest = import('./types').WorkerRequest;
 
-declare const self: DedicatedWorkerGlobalScope & { cv: any };
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const scope = self as unknown as DedicatedWorkerGlobalScope & { cv: any };
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type CV = any;
@@ -15,8 +21,8 @@ let cvPromise: Promise<CV> | null = null;
 function loadCv(): Promise<CV> {
   if (!cvPromise) {
     cvPromise = (async () => {
-      self.importScripts('/vendor/opencv/opencv.js');
-      let cv = self.cv;
+      scope.importScripts('/vendor/opencv/opencv.js');
+      let cv = scope.cv;
       if (cv && typeof cv.then === 'function') {
         cv = await cv;
       } else if (cv && !cv.Mat) {
@@ -28,7 +34,7 @@ function loadCv(): Promise<CV> {
       // Some Emscripten builds leave a `then` on the module, which would make
       // any later `await` on it loop forever.
       if (typeof cv.then === 'function') delete cv.then;
-      self.cv = cv;
+      scope.cv = cv;
       return cv;
     })();
     cvPromise.catch(() => {
@@ -105,7 +111,36 @@ interface Candidate {
 }
 
 // Finds 4-sided shapes in a binary image.
-function collectQuads(cv: CV, bin: any, imgArea: number, mode: number, found: Candidate[]) {
+// Moves each corner a little toward the middle. Used for edge-based shapes, whose
+// outline sits just outside the paper because the edge lines were thickened.
+function inset(q: Corners, px: number): Corners {
+  const cx = (q[0].x + q[1].x + q[2].x + q[3].x) / 4;
+  const cy = (q[0].y + q[1].y + q[2].y + q[3].y) / 4;
+  return q.map((p) => {
+    const d = Math.hypot(cx - p.x, cy - p.y) || 1;
+    return { x: p.x + ((cx - p.x) / d) * px, y: p.y + ((cy - p.y) / d) * px };
+  }) as Corners;
+}
+
+// True if one side of the shape runs along the photo's own edge. That usually
+// means we found a patch of light or shadow, not a sheet of paper.
+function hugsBorder(q: Corners, w: number, h: number): boolean {
+  const m = Math.max(w, h) * 0.015;
+  const onLeft = (p: Pt) => p.x <= m;
+  const onRight = (p: Pt) => p.x >= w - m;
+  const onTop = (p: Pt) => p.y <= m;
+  const onBottom = (p: Pt) => p.y >= h - m;
+  for (let i = 0; i < 4; i++) {
+    const a = q[i];
+    const b = q[(i + 1) % 4];
+    for (const side of [onLeft, onRight, onTop, onBottom]) if (side(a) && side(b)) return true;
+  }
+  return false;
+}
+
+function collectQuads(cv: CV, bin: any, imgArea: number, mode: number, found: Candidate[], shrink = 0) {
+  const w = bin.cols;
+  const h = bin.rows;
   const pool = new Pool();
   try {
     const contours = pool.add(new cv.MatVector());
@@ -132,10 +167,11 @@ function collectQuads(cv: CV, bin: any, imgArea: number, mode: number, found: Ca
         }
         hull.delete();
         if (!quad || !isConvexQuad(quad)) continue;
+        if (hugsBorder(quad, w, h)) continue;
         const area = polygonArea(quad);
         // The quad has to describe the shape well, not just be any 4 points on it.
         if (area / hullArea < 0.85 || area / hullArea > 1.2) continue;
-        found.push({ quad, area });
+        found.push({ quad: shrink ? inset(quad, shrink) : quad, area });
       } finally {
         c.delete();
       }
@@ -162,7 +198,7 @@ function detect(cv: CV, img: ImageData): Corners | null {
     cv.Canny(blur, edges, 30, 100);
     const k3 = pool.add(cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(3, 3)));
     cv.dilate(edges, edges, k3, new cv.Point(-1, -1), 2);
-    collectQuads(cv, edges, area, cv.RETR_LIST, found);
+    collectQuads(cv, edges, area, cv.RETR_LIST, found, 2.5);
 
     // 2. Brightness: paper is usually lighter than the table it's on.
     const bright = pool.add(new cv.Mat());
@@ -234,7 +270,7 @@ function flattenChannel(cv: CV, pool: Pool, ch: any) {
   return out;
 }
 
-function levels(cv: CV, m: any, strength: number) {
+function levels(m: any, strength: number) {
   // Pushes everything that isn't paper-white darker: out = 255 - (255 - in) * strength
   m.convertTo(m, -1, strength, 255 * (1 - strength));
 }
@@ -274,7 +310,7 @@ function applyFilter(
     }
     work = pool.add(new cv.Mat());
     cv.merge(flat, work);
-    levels(cv, work, 1.45);
+    levels(work, 1.45);
     sharpen(cv, pool, work, 0.7);
   } else {
     // Black & white
@@ -352,11 +388,11 @@ async function handle(req: WorkerRequest): Promise<{ result: unknown; transfer: 
   }
 }
 
-self.onmessage = async (e: MessageEvent<{ id: number; req: WorkerRequest }>) => {
+scope.onmessage = async (e: MessageEvent<{ id: number; req: WorkerRequest }>) => {
   const { id, req } = e.data;
   try {
     const { result, transfer } = await handle(req);
-    self.postMessage({ id, ok: true, result }, transfer);
+    scope.postMessage({ id, ok: true, result }, transfer);
   } catch (err) {
     const message =
       typeof err === 'number'
@@ -364,6 +400,6 @@ self.onmessage = async (e: MessageEvent<{ id: number; req: WorkerRequest }>) => 
         : err instanceof Error
           ? err.message
           : String(err);
-    self.postMessage({ id, ok: false, error: message });
+    scope.postMessage({ id, ok: false, error: message });
   }
 };
