@@ -1,108 +1,342 @@
-import { useCallback, useEffect, useState } from 'react';
-import { useObjectUrl } from './lib/useObjectUrl';
-import { APP_NAME } from './config';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Busy, Toast, type ToastMsg } from './components/Status';
-import { IconBack, IconScan } from './components/Icons';
+import { warmUp } from './lib/cvClient';
+import { askForPersistentStorage, deleteDoc, listDocs, loadDoc, renameDoc, saveDoc } from './lib/db';
+import { uid } from './lib/image';
+import { draftFromFile, draftFromPage, renderDraft, type Draft } from './lib/pages';
+import type { DocSummary, Page, ScanDoc } from './lib/types';
+import AdjustScreen from './screens/AdjustScreen';
 import CameraScreen from './screens/CameraScreen';
 import CropScreen from './screens/CropScreen';
-import { warmUp } from './lib/cvClient';
-import { draftFromFile, renderDraft, type Draft } from './lib/pages';
-import type { Page } from './lib/types';
+import DocumentScreen from './screens/DocumentScreen';
+import ExportSheet from './screens/ExportSheet';
+import HomeScreen from './screens/HomeScreen';
+import OcrScreen from './screens/OcrScreen';
 
-type View = { name: 'home' } | { name: 'camera' } | { name: 'crop'; draft: Draft } | { name: 'result'; page: Page };
+type View =
+  | { name: 'home' }
+  | { name: 'camera' }
+  | { name: 'crop'; draft: Draft }
+  | { name: 'adjust'; draft: Draft }
+  | { name: 'document' }
+  | { name: 'ocr' };
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+// e.g. "Scan 21 Dec 2026 18.44" – works as a file name on every phone.
+function defaultName(ts: number) {
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `Scan ${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()} ${hh}.${mm}`;
+}
+
+function newDoc(): ScanDoc {
+  const now = Date.now();
+  return { id: uid(), name: defaultName(now), createdAt: now, updatedAt: now, pages: [], text: '' };
+}
+
+const errorText = (e: unknown, fallback: string) => (e instanceof Error && e.message ? e.message : fallback);
 
 export default function App() {
   const [view, setView] = useState<View>({ name: 'home' });
+  const [doc, setDoc] = useState<ScanDoc | null>(null);
+  const [docs, setDocs] = useState<DocSummary[] | null>(null);
+  const [libError, setLibError] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastMsg | null>(null);
 
   const say = useCallback((text: string, error = false) => setToast({ id: Date.now(), text, error }), []);
 
-  useEffect(() => {
-    warmUp().catch(() => say("The scanner engine didn't load. Check your connection and reload.", true));
-  }, [say]);
+  const refreshLibrary = useCallback(async () => {
+    try {
+      setDocs(await listDocs());
+      setLibError(null);
+    } catch (e) {
+      setDocs([]);
+      setLibError(errorText(e, "Couldn't open your saved documents."));
+    }
+  }, []);
 
+  useEffect(() => {
+    refreshLibrary();
+    // Load the scanner engine in the background so the first scan is quick.
+    warmUp().catch(() =>
+      say("The scanner engine didn't load. Check your internet connection and reload the page.", true),
+    );
+  }, [refreshLibrary, say]);
+
+  // ---------- Saving ----------
+  const docRef = useRef<ScanDoc | null>(null);
+  docRef.current = doc;
+
+  const commit = useCallback(
+    async (next: ScanDoc) => {
+      next = { ...next, updatedAt: Date.now() };
+      setDoc(next);
+      try {
+        await saveDoc(next);
+        askForPersistentStorage();
+        refreshLibrary();
+      } catch (e) {
+        say(errorText(e, "Couldn't save the document on this device."), true);
+      }
+    },
+    [refreshLibrary, say],
+  );
+
+  // ---------- Navigation (also handles the phone's Back button) ----------
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  const pushedRef = useRef(false);
+  const ignorePopRef = useRef(false);
+
+  const parentOf = useCallback((v: View): View => {
+    switch (v.name) {
+      case 'camera':
+        return docRef.current?.pages.length ? { name: 'document' } : { name: 'home' };
+      case 'crop':
+        return v.draft.pageId ? { name: 'document' } : { name: 'camera' };
+      case 'adjust':
+        return { name: 'crop', draft: v.draft };
+      case 'ocr':
+        return { name: 'document' };
+      default:
+        return { name: 'home' };
+    }
+  }, []);
+
+  const go = useCallback((v: View) => {
+    if (v.name !== 'home' && !pushedRef.current) {
+      history.pushState({ app: true }, '');
+      pushedRef.current = true;
+    }
+    if (v.name === 'home' && pushedRef.current) {
+      pushedRef.current = false;
+      ignorePopRef.current = true;
+      history.back();
+    }
+    if (v.name === 'home') setDoc(null);
+    setView(v);
+  }, []);
+
+  const back = useCallback(() => go(parentOf(viewRef.current)), [go, parentOf]);
+
+  useEffect(() => {
+    const onPop = () => {
+      if (ignorePopRef.current) {
+        ignorePopRef.current = false;
+        return;
+      }
+      pushedRef.current = false;
+      if (exportingRef.current) {
+        setExporting(false);
+        history.pushState({ app: true }, '');
+        pushedRef.current = true;
+        return;
+      }
+      const target = parentOf(viewRef.current);
+      if (target.name !== 'home') {
+        history.pushState({ app: true }, '');
+        pushedRef.current = true;
+      } else {
+        setDoc(null);
+      }
+      setView(target);
+    };
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, [parentOf]);
+
+  const exportingRef = useRef(exporting);
+  exportingRef.current = exporting;
+
+  // ---------- Adding pages ----------
   async function openPhoto(file: Blob) {
     setBusy('Finding the page…');
     try {
       const draft = await draftFromFile(file);
-      setView({ name: 'crop', draft });
+      go({ name: 'crop', draft });
     } catch (e) {
-      say(e instanceof Error ? e.message : 'Could not open that photo', true);
+      say(errorText(e, "Couldn't open that photo."), true);
     } finally {
       setBusy(null);
     }
   }
 
-  async function finishCrop(draft: Draft, corners: Draft['edit']['corners']) {
-    setBusy('Straightening the page…');
+  async function importFiles(files: File[]) {
+    if (files.length === 1) return openPhoto(files[0]);
+    const base = docRef.current ?? newDoc();
+    const pages: Page[] = [];
+    let failed = 0;
+    for (let i = 0; i < files.length; i++) {
+      setBusy(`Scanning photo ${i + 1} of ${files.length}…`);
+      try {
+        pages.push(await renderDraft(await draftFromFile(files[i])));
+      } catch {
+        failed++;
+      }
+    }
+    setBusy(null);
+    if (pages.length) {
+      await commit({ ...base, pages: [...base.pages, ...pages] });
+      go({ name: 'document' });
+    }
+    if (failed) say(`${failed} photo${failed === 1 ? '' : 's'} couldn't be opened.`, true);
+    else say(`Added ${pages.length} pages. Tap a page to fix its corners or filter.`);
+  }
+
+  async function finishPage(draft: Draft, edit: Draft['edit']) {
+    setBusy('Saving page…');
     try {
-      const page = await renderDraft({ ...draft, edit: { ...draft.edit, corners, filter: 'original' } });
-      setView({ name: 'result', page });
+      const page = await renderDraft({ ...draft, edit });
+      const base = docRef.current ?? newDoc();
+      const pages = draft.pageId
+        ? base.pages.map((p) => (p.id === page.id ? page : p))
+        : [...base.pages, page];
+      await commit({ ...base, pages });
+      go({ name: 'document' });
     } catch (e) {
-      say(e instanceof Error ? e.message : 'Something went wrong', true);
+      say(errorText(e, "Couldn't finish that page."), true);
     } finally {
       setBusy(null);
     }
   }
+
+  // ---------- Library ----------
+  async function openDoc(id: string) {
+    try {
+      const d = await loadDoc(id);
+      if (!d) {
+        say('That document no longer exists.', true);
+        refreshLibrary();
+        return;
+      }
+      setDoc(d);
+      go({ name: 'document' });
+    } catch (e) {
+      say(errorText(e, "Couldn't open that document."), true);
+    }
+  }
+
+  async function removeDoc(id: string) {
+    try {
+      await deleteDoc(id);
+      say('Document deleted');
+    } catch (e) {
+      say(errorText(e, "Couldn't delete that document."), true);
+    }
+    refreshLibrary();
+  }
+
+  async function rename(id: string, name: string) {
+    try {
+      await renameDoc(id, name);
+    } catch (e) {
+      say(errorText(e, "Couldn't rename that document."), true);
+    }
+    refreshLibrary();
+  }
+
+  // ---------- Page actions ----------
+  function movePage(from: number, to: number) {
+    const d = docRef.current;
+    if (!d || to < 0 || to >= d.pages.length) return;
+    const pages = [...d.pages];
+    const [p] = pages.splice(from, 1);
+    pages.splice(to, 0, p);
+    commit({ ...d, pages });
+  }
+
+  async function deletePage(i: number) {
+    const d = docRef.current;
+    if (!d) return;
+    if (d.pages.length === 1) {
+      await removeDoc(d.id);
+      go({ name: 'home' });
+      return;
+    }
+    commit({ ...d, pages: d.pages.filter((_, j) => j !== i) });
+    say(`Page ${i + 1} deleted`);
+  }
+
+  const onTextChange = useCallback(
+    (text: string) => {
+      const d = docRef.current;
+      if (d && d.text !== text) commit({ ...d, text });
+    },
+    [commit],
+  );
+
+  const pageCount = doc?.pages.length ?? 0;
+  const editing = (view.name === 'crop' || view.name === 'adjust') && !!view.draft.pageId;
 
   return (
     <div className="app">
       {view.name === 'home' && (
-        <div className="home">
-          <div className="topbar">
-            <div className="brand">
-              <img src="/icons/icon.svg" alt="" />
-              <h1>{APP_NAME}</h1>
-            </div>
-          </div>
-          <div className="home-scroll" />
-          <div className="scan-dock">
-            <button className="scan-big" onClick={() => setView({ name: 'camera' })}>
-              <IconScan /> Scan
-            </button>
-          </div>
-        </div>
+        <HomeScreen
+          docs={docs}
+          error={libError}
+          onScan={() => go({ name: 'camera' })}
+          onImport={importFiles}
+          onOpen={openDoc}
+          onRename={rename}
+          onDelete={removeDoc}
+        />
       )}
 
       {view.name === 'camera' && (
-        <CameraScreen
-          pageCount={0}
-          onClose={() => setView({ name: 'home' })}
-          onPhoto={openPhoto}
-          onFiles={(files) => openPhoto(files[0])}
-        />
+        <CameraScreen pageCount={pageCount} onClose={back} onPhoto={openPhoto} onFiles={importFiles} />
       )}
 
       {view.name === 'crop' && (
         <CropScreen
+          key={view.draft.source.size + ':' + (view.draft.pageId ?? 'new')}
           draft={view.draft}
-          onBack={() => setView({ name: 'camera' })}
-          onNext={(c) => finishCrop(view.draft, c)}
+          onBack={back}
+          backLabel={editing ? 'Cancel' : 'Retake'}
+          onNext={(corners) => {
+            const draft = { ...view.draft, edit: { ...view.draft.edit, corners } };
+            go({ name: 'adjust', draft });
+          }}
         />
       )}
 
-      {view.name === 'result' && <Result page={view.page} onBack={() => setView({ name: 'home' })} />}
+      {view.name === 'adjust' && (
+        <AdjustScreen
+          draft={view.draft}
+          onBack={back}
+          doneLabel={editing ? 'Save page' : pageCount ? `Add as page ${pageCount + 1}` : 'Done'}
+          onDone={(edit) => finishPage(view.draft, edit)}
+          onEditChange={(edit) => {
+            // Remember filter choices if the user goes back to cropping.
+            view.draft.edit = { ...edit, corners: view.draft.edit.corners };
+          }}
+        />
+      )}
+
+      {view.name === 'document' && doc && (
+        <DocumentScreen
+          doc={doc}
+          onBack={() => go({ name: 'home' })}
+          onRename={(name) => commit({ ...doc, name })}
+          onAddScan={() => go({ name: 'camera' })}
+          onAddFiles={importFiles}
+          onEditPage={(i) => go({ name: 'crop', draft: draftFromPage(doc.pages[i]) })}
+          onMovePage={movePage}
+          onDeletePage={deletePage}
+          onOcr={() => go({ name: 'ocr' })}
+          onExport={() => setExporting(true)}
+        />
+      )}
+
+      {view.name === 'ocr' && doc && <OcrScreen doc={doc} onBack={back} onTextChange={onTextChange} say={say} />}
+
+      {exporting && doc && <ExportSheet doc={doc} onClose={() => setExporting(false)} say={say} />}
 
       {busy && <Busy label={busy} />}
-      {toast && <Toast msg={toast} onDone={() => setToast(null)} />}
-    </div>
-  );
-}
-
-function Result({ page, onBack }: { page: Page; onBack: () => void }) {
-  const url = useObjectUrl(page.output);
-  return (
-    <div className="editor">
-      <div className="topbar">
-        <button className="icon-btn light" onClick={onBack} aria-label="Back">
-          <IconBack />
-        </button>
-        <h1>Result</h1>
-      </div>
-      <div className="editor-stage">
-        <img className="preview-img" src={url} alt="Flattened page" />
-      </div>
+      {toast && <Toast key={toast.id} msg={toast} onDone={() => setToast(null)} />}
     </div>
   );
 }

@@ -52,8 +52,12 @@ const cjkGap = new RegExp(`([${CJK}])[ \\t]+(?=[${CJK}])`, 'g');
 export function tidy(text: string): string {
   return text
     .replace(cjkGap, '$1')
+    // Stray bars that Tesseract reads from page edges and dotted rules
+    .replace(/^[ \t]*[|¦][ \t]*/gm, '')
+    .replace(/[ \t]*[|¦][ \t]*$/gm, '')
     .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
+    // Tesseract leaves a blank line between most lines; keep text compact
+    .replace(/\n{2,}/g, '\n')
     .trim();
 }
 

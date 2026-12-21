@@ -11,6 +11,7 @@ interface Props {
   onBack: () => void;
   onDone: (edit: PageEdit) => void;
   doneLabel: string;
+  onEditChange?: (edit: PageEdit) => void;
 }
 
 const FILTERS: { id: FilterMode; label: string }[] = [
@@ -20,7 +21,7 @@ const FILTERS: { id: FilterMode; label: string }[] = [
   { id: 'bw', label: 'Black & White' },
 ];
 
-export default function AdjustScreen({ draft, onBack, onDone, doneLabel }: Props) {
+export default function AdjustScreen({ draft, onBack, onDone, doneLabel, onEditChange }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const flatRef = useRef<ImageData | null>(null);
   const [edit, setEdit] = useState<PageEdit>(draft.edit);
@@ -89,6 +90,8 @@ export default function AdjustScreen({ draft, onBack, onDone, doneLabel }: Props
     render({ filter: edit.filter, brightness: edit.brightness, contrast: edit.contrast, rotation: edit.rotation });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ready, edit.filter, edit.brightness, edit.contrast, edit.rotation]);
+
+  useEffect(() => onEditChange?.(edit), [edit, onEditChange]);
 
   const set = (patch: Partial<PageEdit>) => setEdit((e) => ({ ...e, ...patch }));
   const rotate = (by: 90 | -90) => set({ rotation: (((edit.rotation + by) % 360) + 360) % 360 as Rotation });

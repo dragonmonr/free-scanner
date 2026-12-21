@@ -10,6 +10,7 @@ interface Props {
   onBack: () => void;
   onNext: (corners: Corners) => void;
   nextLabel?: string;
+  backLabel?: string;
 }
 
 function isConvex(q: Corners): boolean {
@@ -30,7 +31,7 @@ function isConvex(q: Corners): boolean {
 const LOUPE = 110;
 const ZOOM = 2.2;
 
-export default function CropScreen({ draft, onBack, onNext, nextLabel = 'Next' }: Props) {
+export default function CropScreen({ draft, onBack, onNext, nextLabel = 'Next', backLabel = 'Retake' }: Props) {
   const stageRef = useRef<HTMLDivElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const [corners, setCorners] = useState<Corners>(draft.edit.corners);
@@ -208,7 +209,7 @@ export default function CropScreen({ draft, onBack, onNext, nextLabel = 'Next' }
 
       <div className="editor-bottom">
         <button className="btn" onClick={onBack}>
-          Retake
+          {backLabel}
         </button>
         <button className="btn primary" disabled={!valid} onClick={() => onNext(corners)}>
           {nextLabel}

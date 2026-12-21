@@ -247,7 +247,9 @@ function warp(cv: CV, pool: Pool, src: any, c: Corners, maxSize: number) {
   const from = pool.add(
     cv.matFromArray(4, 1, cv.CV_32FC2, [c[0].x, c[0].y, c[1].x, c[1].y, c[2].x, c[2].y, c[3].x, c[3].y]),
   );
-  const to = pool.add(cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, w, 0, w, h, 0, h]));
+  // Trim a hair off each side so a sliver of table never shows at the edges.
+  const m = Math.max(w, h) * 0.004;
+  const to = pool.add(cv.matFromArray(4, 1, cv.CV_32FC2, [-m, -m, w + m, -m, w + m, h + m, -m, h + m]));
   const M = pool.add(cv.getPerspectiveTransform(from, to));
   const out = pool.add(new cv.Mat());
   cv.warpPerspective(src, out, M, new cv.Size(w, h), cv.INTER_CUBIC, cv.BORDER_REPLICATE, new cv.Scalar());
@@ -317,17 +319,28 @@ function applyFilter(
     const gray = pool.add(new cv.Mat());
     cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
     const flat = flattenChannel(cv, pool, gray);
-    let block = Math.round(Math.max(flat.cols, flat.rows) / 45);
-    block = Math.max(15, block | 1);
-    const adaptive = pool.add(new cv.Mat());
-    cv.adaptiveThreshold(flat, adaptive, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, block, 12);
-    // Only call a pixel ink if it is also clearly darker than the paper.
-    // This stops speckles appearing in blank areas.
-    const darkish = pool.add(new cv.Mat());
-    cv.threshold(flat, darkish, 225, 255, cv.THRESH_BINARY);
+    // Here brightness and contrast move the ink/paper cut-off instead of
+    // greying the result, which is what you want from a B&W scan.
+    if (brightness !== 0 || contrast !== 0) {
+      const a = 1 + contrast / 100;
+      flat.convertTo(flat, -1, a, brightness * 1.28 + 128 * (1 - a));
+    }
+    // 1. Global cut-off: fills thick strokes and bold text solidly.
+    const global = pool.add(new cv.Mat());
+    cv.threshold(flat, global, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
+    // 2. Local cut-off: keeps faint and thin text that the global one misses...
+    let block = Math.round(Math.max(flat.cols, flat.rows) / 60);
+    block = Math.max(11, block | 1);
+    const local = pool.add(new cv.Mat());
+    cv.adaptiveThreshold(flat, local, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, block, 9);
+    // ...but only where the pixel is clearly darker than paper, so blank areas stay clean.
+    const paper = pool.add(new cv.Mat());
+    cv.threshold(flat, paper, 228, 255, cv.THRESH_BINARY);
+    cv.bitwise_or(local, paper, local);
     work = pool.add(new cv.Mat());
-    cv.bitwise_or(adaptive, darkish, work);
-    cv.medianBlur(work, work, 3);
+    cv.bitwise_and(global, local, work);
+    if (Math.max(work.cols, work.rows) > 1600) cv.medianBlur(work, work, 3);
+    return toRgba(cv, pool, work);
   }
 
   if (brightness !== 0 || contrast !== 0) {
@@ -336,6 +349,10 @@ function applyFilter(
     work.convertTo(work, -1, alpha, beta);
   }
 
+  return toRgba(cv, pool, work);
+}
+
+function toRgba(cv: CV, pool: Pool, work: any) {
   const out = pool.add(new cv.Mat());
   cv.cvtColor(work, out, work.channels() === 1 ? cv.COLOR_GRAY2RGBA : cv.COLOR_RGB2RGBA);
   return out;

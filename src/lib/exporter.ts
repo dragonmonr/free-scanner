@@ -27,6 +27,8 @@ export async function buildPdf(
 ): Promise<Blob> {
   const pdf = await PDFDocument.create({ updateMetadata: false });
   pdf.setTitle(opts.title);
+  pdf.setProducer('');
+  pdf.setCreator('');
   for (let i = 0; i < pages.length; i++) {
     const p = pages[i];
     const jpg = await reencode(p.output, opts.quality);
