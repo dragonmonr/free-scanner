@@ -70,7 +70,7 @@ export async function renderDraft(d: Draft): Promise<Page> {
     brightness: d.edit.brightness,
     contrast: d.edit.contrast,
     rotation: d.edit.rotation,
-  }, d.lens);
+  }, d.lens, { curve: d.edit.curve, fingers: d.edit.fingers });
   const output = await imageDataToBlob(out, 0.95);
   const thumb = await makeThumb(output);
   return {

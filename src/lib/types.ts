@@ -15,7 +15,13 @@ export interface PageEdit {
   brightness: number; // -100..100
   contrast: number; // -100..100
   rotation: Rotation;
+  /** Straighten bent pages (on unless false). */
+  curve?: boolean;
+  /** Paint over fingertips at the page's edge (on unless false). */
+  fingers?: boolean;
 }
+
+export type Extras = Pick<PageEdit, 'curve' | 'fingers'>;
 
 export interface Page {
   id: string;
@@ -55,7 +61,7 @@ export type WorkerRequest =
   | { type: 'init' }
   | { type: 'detect'; image: ImageData }
   | { type: 'refine'; image: ImageData; corners: Corners }
-  | { type: 'warp'; image: ImageData; corners: Corners; maxSize: number; lens?: number }
+  | { type: 'warp'; image: ImageData; corners: Corners; maxSize: number; lens?: number; extras?: Extras }
   | {
       type: 'filter';
       image: ImageData;
@@ -72,6 +78,7 @@ export type WorkerRequest =
       corners: Corners;
       maxSize: number;
       lens?: number;
+      extras?: Extras;
       filter: FilterMode;
       brightness: number;
       contrast: number;
