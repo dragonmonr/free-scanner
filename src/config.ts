@@ -7,6 +7,8 @@ export const APP_DESCRIPTION =
 
 // Photos bigger than this (longest side, in pixels) are shrunk before processing.
 export const MAX_SOURCE_SIZE = 4000;
+// Finished pages are at most this long: A4 at 300 dots per inch.
+export const MAX_PAGE_SIZE = 3508;
 // Size used for the live filter preview, so sliders stay smooth.
 export const PREVIEW_SIZE = 1400;
 // Size used for corner detection. Small is fast and still accurate enough.

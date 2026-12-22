@@ -1,5 +1,5 @@
 // Turns a photo plus edit settings into a finished page.
-import { DETECT_SIZE, MAX_SOURCE_SIZE, REFINE_SIZE } from '../config';
+import { DETECT_SIZE, MAX_PAGE_SIZE, REFINE_SIZE } from '../config';
 import { detectCorners, processPage, refineCorners } from './cvClient';
 import { blobToImageData, fullCorners, imageDataToBlob, loadPhoto, makeThumb, scaleCorners, uid } from './image';
 import type { Corners, Page, PageEdit } from './types';
@@ -10,6 +10,7 @@ export interface Draft {
   source: Blob;
   width: number;
   height: number;
+  lens?: number;
   edit: PageEdit;
   /** True if the corners came from automatic detection. */
   detected: boolean;
@@ -44,7 +45,7 @@ export async function findPage(source: Blob, width: number, height: number) {
 export async function draftFromFile(file: Blob): Promise<Draft> {
   const photo = await loadPhoto(file);
   const { corners, detected } = await findPage(photo.blob, photo.width, photo.height);
-  return { source: photo.blob, width: photo.width, height: photo.height, edit: defaultEdit(corners), detected };
+  return { source: photo.blob, width: photo.width, height: photo.height, lens: photo.lens, edit: defaultEdit(corners), detected };
 }
 
 export function draftFromPage(p: Page): Draft {
@@ -53,6 +54,7 @@ export function draftFromPage(p: Page): Draft {
     source: p.source,
     width: p.sourceWidth,
     height: p.sourceHeight,
+    lens: p.lens,
     edit: structuredClone(p.edit),
     detected: true,
   };
@@ -63,12 +65,12 @@ export async function renderDraft(d: Draft): Promise<Page> {
   const pixels = await blobToImageData(d.source);
   // The source may have been decoded at a slightly different size; keep corners in step.
   const s = pixels.width / d.width;
-  const out = await processPage(pixels, scaleCorners(d.edit.corners, s), MAX_SOURCE_SIZE, {
+  const out = await processPage(pixels, scaleCorners(d.edit.corners, s), MAX_PAGE_SIZE, {
     filter: d.edit.filter,
     brightness: d.edit.brightness,
     contrast: d.edit.contrast,
     rotation: d.edit.rotation,
-  });
+  }, d.lens);
   const output = await imageDataToBlob(out, 0.95);
   const thumb = await makeThumb(output);
   return {
@@ -76,6 +78,7 @@ export async function renderDraft(d: Draft): Promise<Page> {
     source: d.source,
     sourceWidth: d.width,
     sourceHeight: d.height,
+    lens: d.lens,
     edit: structuredClone(d.edit),
     output,
     outputWidth: out.width,

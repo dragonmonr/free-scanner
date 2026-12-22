@@ -43,7 +43,8 @@ export async function buildPdf(
       pdf.addPage([w, h]).drawImage(img, { x: 0, y: 0, width: w, height: h });
     } else {
       // A4, turned sideways for wide pages, with the scan centred and scaled to fit.
-      const landscape = img.width > img.height;
+      // Nearly square pages stay upright.
+      const landscape = img.width > img.height * 1.08;
       const pw = landscape ? A4.h : A4.w;
       const ph = landscape ? A4.w : A4.h;
       const s = Math.min(pw / img.width, ph / img.height);

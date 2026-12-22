@@ -44,7 +44,7 @@ export default function AdjustScreen({ draft, onBack, onDone, doneLabel, onEditC
       try {
         const full = await blobToImageData(draft.source);
         const s = full.width / draft.width;
-        const flat = await warpPage(full, scaleCorners(draft.edit.corners, s), PREVIEW_SIZE);
+        const flat = await warpPage(full, scaleCorners(draft.edit.corners, s), PREVIEW_SIZE, draft.lens);
         if (cancelled) return;
         flatRef.current = flat;
         keyRef.current = `${Date.now()}-${Math.random()}`;

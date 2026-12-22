@@ -131,6 +131,7 @@ async function decodeRecord<T>(rec: T | EncryptedRecord | undefined): Promise<T 
 /** Turns on App lock and encrypts every saved document. */
 export async function enableLock(passcode: string): Promise<void> {
   if (await isLockEnabled()) throw new Error('App lock is already on');
+  await Promise.allSettled(saving.values());
   const { key, wrapped } = await createKey(passcode);
   const db = await openDb();
   // Save the lock first, so documents encrypted below can always be read back.
@@ -144,6 +145,7 @@ export async function enableLock(passcode: string): Promise<void> {
 /** Turns off App lock and stores documents unencrypted again. */
 export async function disableLock(passcode: string): Promise<boolean> {
   if (!(await unlock(passcode))) return false;
+  await Promise.allSettled(saving.values());
   await rewriteAll(null);
   const db = await openDb();
   const tx = db.transaction(SETTINGS, 'readwrite');
@@ -195,8 +197,35 @@ export function summarize(doc: ScanDoc): DocSummary {
   };
 }
 
-export async function saveDoc(doc: ScanDoc): Promise<void> {
-  const key = await requireKey();
+// Saves run one at a time. If newer versions of a document arrive while one is
+// being written, only the latest is written next: during a long batch scan that
+// saves rewriting (and encrypting) every page again for each new photo.
+const waiting = new Map<string, { doc: ScanDoc; key: Promise<CryptoKey | null> }>();
+const saving = new Map<string, Promise<void>>();
+
+export function saveDoc(doc: ScanDoc): Promise<void> {
+  // Take the key now, so a save asked for before the app locks still finishes.
+  const key = requireKey();
+  key.catch(() => {}); // reported by writeDoc
+  waiting.set(doc.id, { doc, key });
+  const running = saving.get(doc.id);
+  if (running) return running;
+  const run = (async () => {
+    try {
+      for (let d = waiting.get(doc.id); d; d = waiting.get(doc.id)) {
+        waiting.delete(doc.id);
+        await writeDoc(d.doc, await d.key);
+      }
+    } finally {
+      waiting.delete(doc.id);
+      saving.delete(doc.id);
+    }
+  })();
+  saving.set(doc.id, run);
+  return run;
+}
+
+async function writeDoc(doc: ScanDoc, key: CryptoKey | null): Promise<void> {
   const [d, s] = await Promise.all([encodeRecord(doc, key), encodeRecord(summarize(doc), key)]);
   const db = await openDb();
   const tx = db.transaction([DOCS, SUMMARIES], 'readwrite');
@@ -218,6 +247,8 @@ export async function listDocs(): Promise<DocSummary[]> {
 }
 
 export async function deleteDoc(id: string): Promise<void> {
+  waiting.delete(id);
+  await saving.get(id)?.catch(() => {});
   const db = await openDb();
   const tx = db.transaction([DOCS, SUMMARIES], 'readwrite');
   tx.objectStore(DOCS).delete(id);
@@ -235,6 +266,8 @@ export async function renameDoc(id: string, name: string): Promise<void> {
 
 /** Deletes every saved document, the lock and all settings from this device. */
 export async function deleteEverything(): Promise<void> {
+  waiting.clear();
+  await Promise.allSettled(saving.values());
   dataKey = null;
   const db = await openDb().catch(() => null);
   db?.close();

@@ -1,11 +1,13 @@
 // Small helpers for moving pictures between files, blobs, canvases and ImageData.
 import { MAX_SOURCE_SIZE } from '../config';
+import { readLens } from './lens';
 import type { Corners, Pt } from './types';
 
 export interface LoadedImage {
   blob: Blob;
   width: number;
   height: number;
+  lens?: number;
 }
 
 function makeCanvas(w: number, h: number) {
@@ -63,6 +65,7 @@ export function canvasToBlob(c: HTMLCanvasElement, type = 'image/jpeg', quality 
 
 /** Opens a photo, shrinks it if it's very large, and re-encodes it as JPEG. */
 export async function loadPhoto(file: Blob): Promise<LoadedImage> {
+  const lens = await readLens(file);
   const img = await decode(file);
   const { w: ow, h: oh } = sizeOf(img);
   if (!ow || !oh) throw new Error('That image looks empty.');
@@ -73,7 +76,7 @@ export async function loadPhoto(file: Blob): Promise<LoadedImage> {
   ctx.drawImage(img, 0, 0, w, h);
   if ('close' in img) img.close();
   const blob = await canvasToBlob(c, 'image/jpeg', 0.92);
-  return { blob, width: w, height: h };
+  return { blob, width: w, height: h, lens };
 }
 
 /** Reads a blob into pixels, optionally shrunk so its longest side is at most maxSize. */
