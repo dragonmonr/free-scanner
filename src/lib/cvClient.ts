@@ -5,6 +5,7 @@ let worker: Worker | null = null;
 let nextId = 1;
 const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
 let readyPromise: Promise<void> | null = null;
+let started = false; // the engine has loaded in the current worker
 
 function getWorker(): Worker {
   if (!worker) {
@@ -23,7 +24,8 @@ function getWorker(): Worker {
       pending.clear();
       worker?.terminate();
       worker = null;
-      readyPromise = null;
+      if (started) readyPromise = null;
+      started = false;
     };
   }
   return worker;
@@ -38,12 +40,27 @@ function call<T>(req: WorkerRequest, transfer: Transferable[] = []): Promise<T> 
   });
 }
 
+// The worker's own file can fail to download too, so start over a few times.
+async function start(): Promise<void> {
+  for (let tries = 1; ; tries++) {
+    try {
+      await call<boolean>({ type: 'init' });
+      started = true;
+      return;
+    } catch (e) {
+      if (tries >= 4) throw e;
+      await new Promise((r) => setTimeout(r, 800 * tries));
+    }
+  }
+}
+
 /** Starts loading OpenCV in the background. Safe to call many times. */
 export function warmUp(): Promise<void> {
   if (!readyPromise) {
-    readyPromise = call<boolean>({ type: 'init' }).then(() => undefined);
-    readyPromise.catch(() => {
-      readyPromise = null;
+    const attempt = start();
+    readyPromise = attempt;
+    attempt.catch(() => {
+      if (readyPromise === attempt) readyPromise = null;
     });
   }
   return readyPromise;
