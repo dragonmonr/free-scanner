@@ -10,7 +10,7 @@ No ads, no tracking, no watermarks and no limits.
 
 ## What it does
 
-1. **Capture**: use the rear camera or pick photos from your gallery. If the camera can't start, the app says why and offers the gallery instead. While the camera is open, an orange outline shows when it has found the page. The shutter always takes a real full-resolution photo, never a frame from the preview. On Android (Chrome), the app waits until you hold still, focuses, then takes the photo itself. Safari on iPhone doesn't let web pages do that, so there the shutter opens the iPhone's own camera instead. Either way you get the same full-size, focused photo. Tap the preview to focus on a spot, and use the lightning button to turn on the light where the phone supports it.
+1. **Capture**: use the rear camera or pick photos from your gallery. If the camera can't start, the app says why and offers the gallery instead. While the camera is open, an orange outline shows when it has found the page. The shutter always takes a real full-resolution photo, never a frame from the preview. On Android (Chrome), the app waits until you hold still, focuses, then takes the photo itself. Safari on iPhone and iPad doesn't let web pages do that, so there **Scan** opens the device's own camera straight away (one tap, no extra in-app camera step). Either way you get the same full-size, focused photo. Tap the preview to focus on a spot, and use the lightning button to turn on the light where the phone supports it.
 2. **Find the edges**: the four corners are detected automatically. You can drag them, and a magnifier appears under your finger. If no page is found, the corners start at the edges of the whole photo.
 3. **Flatten**: the page is straightened with a perspective correction.
 4. **Filters**: Original, Auto Enhance (evens out shadows, whitens the paper, sharpens text), Greyscale and Black & White, plus brightness, contrast and rotate, all with a live preview.
@@ -84,7 +84,7 @@ It then opens full screen with its own icon, and keeps working offline after the
 
 Use a real receipt on a dark table, photographed at an angle.
 
-1. **Capture**: tap **Scan**. Allow the camera. Point it at the receipt and wait for the orange outline and the "Page found" message, then tap the round button and hold still until it says the photo is taken. On iPhone the round button opens the camera app; take the photo there and tap **Use Photo**. Also try **Gallery**. To test the fallback, deny camera permission: you should get a clear message and a **Choose photos** button.
+1. **Capture**: tap **Scan**. Allow the camera. Point it at the receipt and wait for the orange outline and the "Page found" message, then tap the round button and hold still until it says the photo is taken. On iPhone and iPad, **Scan** opens the camera app directly; take the photo and tap **Use Photo**. **Retake** opens it again. Also try **Gallery**. To test the fallback, deny camera permission: you should get a clear message and a **Choose photos** button.
 2. **Edge detection**: on the Crop screen the corners should sit on the receipt's corners. Drag one; a magnifier shows under your finger. Try **Whole photo** and **Auto detect**. A photo with no page in it should show "Couldn't find the page edges".
 3. **Flatten**: tap **Next**. The receipt should look straight, as if scanned.
 4. **Filters**: switch between the four filters. **Auto Enhance** should remove the shadow and make the paper white. Move the sliders and rotate. The preview updates as you go.
