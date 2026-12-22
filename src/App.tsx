@@ -15,6 +15,7 @@ import {
 } from './lib/db';
 import { longestSide, makeThumb, THUMB_SIZE, uid } from './lib/image';
 import { openSystemCamera, scanWithSystemCamera } from './lib/systemCamera';
+import { setSafeToUpdate } from './lib/updates';
 import { draftFromFile, draftFromPage, renderDraft, type Draft } from './lib/pages';
 import type { DocSummary, Page, ScanDoc } from './lib/types';
 import AdjustScreen from './screens/AdjustScreen';
@@ -380,6 +381,11 @@ export default function App() {
     },
     [commit],
   );
+
+  // A new version is switched in only on the home screen, with nothing in progress.
+  useEffect(() => {
+    setSafeToUpdate(view.name === 'home' && !busy && !exporting);
+  }, [view.name, busy, exporting]);
 
   const pageCount = doc?.pages.length ?? 0;
   const editing = (view.name === 'crop' || view.name === 'adjust') && !!view.draft.pageId;

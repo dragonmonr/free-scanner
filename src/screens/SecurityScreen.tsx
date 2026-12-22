@@ -138,6 +138,8 @@ export default function SecurityScreen({ lockOn, onBack, onLockChanged, onEraseA
             <IconTrash /> Delete all my data
           </button>
         </section>
+
+        <p className="app-version">Version {__APP_VERSION__}</p>
       </div>
 
       {mode && (
