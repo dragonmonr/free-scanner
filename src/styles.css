@@ -1543,3 +1543,121 @@ body.concealed #root {
   height: 100%;
   object-fit: contain;
 }
+
+.size-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.size-list button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 56px;
+  padding: 8px 14px;
+  text-align: left;
+  background: var(--card);
+  color: var(--ink);
+  border: 2px solid var(--line);
+  border-radius: 14px;
+}
+
+.size-list button.on {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+}
+
+.size-list small,
+.check small {
+  display: block;
+  color: var(--muted);
+  font-size: 0.82rem;
+  line-height: 1.35;
+}
+
+.size-mb {
+  font-weight: 700;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.doc-space {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 16px 8px;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.link-btn {
+  background: none;
+  border: none;
+  color: var(--brand);
+  font-weight: 600;
+  min-height: 44px;
+  padding: 0 4px;
+  white-space: nowrap;
+}
+
+.space-used {
+  text-align: center;
+  color: var(--muted);
+  font-size: 0.85rem;
+  margin: 14px 0 4px;
+}
+
+.auto-pill {
+  min-height: 44px;
+  padding: 0 16px;
+  border-radius: 999px;
+  border: 1.5px solid rgba(255, 255, 255, 0.4);
+  background: none;
+  color: #fff;
+  font-weight: 600;
+}
+
+.auto-pill.on {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #1d2422;
+}
+
+.fixes {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 2px 12px 4px;
+}
+
+.fix-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1.5px solid rgba(255, 255, 255, 0.3);
+  background: none;
+  color: rgba(255, 255, 255, 0.75);
+  font-size: 0.85rem;
+}
+
+.fix-pill .icon {
+  width: 16px;
+  height: 16px;
+  opacity: 0;
+}
+
+.fix-pill.on {
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.fix-pill.on .icon {
+  opacity: 1;
+}

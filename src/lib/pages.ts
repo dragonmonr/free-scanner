@@ -1,7 +1,18 @@
 // Turns a photo plus edit settings into a finished page.
 import { DETECT_SIZE, MAX_PAGE_SIZE, REFINE_SIZE } from '../config';
 import { detectCorners, processPage, refineCorners } from './cvClient';
-import { blobToImageData, fullCorners, imageDataToBlob, loadPhoto, makeThumb, scaleCorners, uid } from './image';
+import {
+  blobToImageData,
+  canvasToBlob,
+  encodePhoto,
+  fullCorners,
+  imageDataToCanvas,
+  makeThumb,
+  openPhoto,
+  reencode,
+  scaleCorners,
+  uid,
+} from './image';
 import type { Corners, Page, PageEdit } from './types';
 
 export interface Draft {
@@ -25,7 +36,7 @@ export const defaultEdit = (corners: Corners): PageEdit => ({
 });
 
 /** Finds the page in a photo. Returns full-image corners if nothing is found. */
-export async function findPage(source: Blob, width: number, height: number) {
+export async function findPage(source: Blob | HTMLCanvasElement, width: number, height: number) {
   try {
     const small = await blobToImageData(source, DETECT_SIZE);
     const found = await detectCorners(small);
@@ -43,9 +54,25 @@ export async function findPage(source: Blob, width: number, height: number) {
 }
 
 export async function draftFromFile(file: Blob): Promise<Draft> {
-  const photo = await loadPhoto(file);
-  const { corners, detected } = await findPage(photo.blob, photo.width, photo.height);
-  return { source: photo.blob, width: photo.width, height: photo.height, lens: photo.lens, edit: defaultEdit(corners), detected };
+  const photo = await openPhoto(file);
+  const [source, { corners, detected }] = await Promise.all([
+    encodePhoto(photo.canvas),
+    findPage(photo.canvas, photo.width, photo.height),
+  ]);
+  return { source, width: photo.width, height: photo.height, lens: photo.lens, edit: defaultEdit(corners), detected };
+}
+
+/** Photo to finished page in one go (batches and imports). Opens the photo only once, so it's quicker. */
+export async function pageFromFile(file: Blob): Promise<Page> {
+  const photo = await openPhoto(file);
+  const saving = encodePhoto(photo.canvas);
+  saving.catch(() => undefined); // reported below
+  const { corners, detected } = await findPage(photo.canvas, photo.width, photo.height);
+  const pixels = await blobToImageData(photo.canvas);
+  const rest = { width: photo.width, height: photo.height, lens: photo.lens, edit: defaultEdit(corners), detected };
+  const [out, source] = await Promise.all([processDraft(rest, pixels), saving]);
+  photo.canvas.width = 0; // give the memory back right away
+  return finishPage({ ...rest, source }, out);
 }
 
 export function draftFromPage(p: Page): Draft {
@@ -62,17 +89,27 @@ export function draftFromPage(p: Page): Draft {
 
 /** Runs the full-resolution crop, straighten and filter, and returns a page. */
 export async function renderDraft(d: Draft): Promise<Page> {
-  const pixels = await blobToImageData(d.source);
+  return finishPage(d, await processDraft(d, await blobToImageData(d.source)));
+}
+
+function processDraft(d: Omit<Draft, 'source'>, pixels: ImageData): Promise<ImageData> {
   // The source may have been decoded at a slightly different size; keep corners in step.
   const s = pixels.width / d.width;
-  const out = await processPage(pixels, scaleCorners(d.edit.corners, s), MAX_PAGE_SIZE, {
-    filter: d.edit.filter,
-    brightness: d.edit.brightness,
-    contrast: d.edit.contrast,
-    rotation: d.edit.rotation,
-  }, d.lens, { curve: d.edit.curve, fingers: d.edit.fingers });
-  const output = await imageDataToBlob(out, 0.95);
-  const thumb = await makeThumb(output);
+  const { filter, brightness, contrast, rotation, curve, fingers } = d.edit;
+  return processPage(
+    pixels,
+    scaleCorners(d.edit.corners, s),
+    MAX_PAGE_SIZE,
+    { filter, brightness, contrast, rotation },
+    d.lens,
+    { curve, fingers },
+  );
+}
+
+async function finishPage(d: Draft, out: ImageData): Promise<Page> {
+  const canvas = imageDataToCanvas(out);
+  const [output, thumb] = await Promise.all([canvasToBlob(canvas, 'image/jpeg', 0.95), makeThumb(canvas)]);
+  canvas.width = 0;
   return {
     id: d.pageId ?? uid(),
     source: d.source,
@@ -85,4 +122,24 @@ export async function renderDraft(d: Draft): Promise<Page> {
     outputHeight: out.height,
     thumb,
   };
+}
+
+/**
+ * Makes a saved page take less space: the original photo is kept smaller (it's
+ * only used if the page is edited again) and the page is compressed a little.
+ */
+export async function compactPage(p: Page): Promise<Page> {
+  const long = Math.max(p.sourceWidth, p.sourceHeight);
+  const next = { ...p };
+  const s = Math.min(1, 2600 / long);
+  const source = await reencode(p.source, 0.78, 2600);
+  if (source.size < p.source.size * 0.9) {
+    next.source = source;
+    next.sourceWidth = Math.max(1, Math.round(p.sourceWidth * s));
+    next.sourceHeight = Math.max(1, Math.round(p.sourceHeight * s));
+    next.edit = { ...p.edit, corners: scaleCorners(p.edit.corners, s) };
+  }
+  const output = await reencode(p.output, 0.82);
+  if (output.size < p.output.size * 0.9) next.output = output;
+  return next;
 }

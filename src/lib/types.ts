@@ -37,6 +37,22 @@ export interface Page {
   outputWidth: number;
   outputHeight: number;
   thumb: Blob;
+  /** Words read from the page and where they sit, for searchable PDFs. */
+  words?: PageText;
+}
+
+/** A word and its box, as fractions (0..1) of the finished page. */
+export interface Word {
+  t: string;
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+export interface PageText {
+  langs: string;
+  lines: Word[][];
 }
 
 export interface ScanDoc {
@@ -54,6 +70,8 @@ export interface DocSummary {
   createdAt: number;
   updatedAt: number;
   pageCount: number;
+  /** Space the document takes on this device. Missing on ones saved by older versions. */
+  bytes?: number;
   thumb: Blob | null;
 }
 

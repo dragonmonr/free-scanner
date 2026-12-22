@@ -1372,17 +1372,21 @@ function cleanPaper(cv: CV, pool: Pool, m: any, light: any) {
   const grain = Math.sqrt(spread / Math.max(1, below));
   const hi = paper - Math.max(2.5, grain * 0.5);
   const lo = hi - Math.max(5, grain * 0.75);
+  // Worked out at half size, which looks the same and takes a quarter of the time.
+  const half = new cv.Size(Math.ceil(m.cols / 2), Math.ceil(m.rows / 2));
   const around = pool.add(new cv.Mat());
-  cv.GaussianBlur(m, around, new cv.Size(0, 0), Math.max(1.4, Math.max(m.cols, m.rows) / 1400));
+  cv.resize(m, around, half, 0, 0, cv.INTER_AREA);
+  cv.GaussianBlur(around, around, new cv.Size(0, 0), Math.max(0.65, Math.max(m.cols, m.rows) / 2900));
   // Evening out a dark corner also made its grain stronger. Allow for that.
   const strongest = cv.minMaxLoc(light).maxVal || 255;
   const power = pool.add(new cv.Mat());
-  cv.resize(light, power, new cv.Size(m.cols, m.rows), 0, 0, cv.INTER_LINEAR);
+  cv.resize(light, power, half, 0, 0, cv.INTER_LINEAR);
   cv.bitwise_not(around, around);
   cv.multiply(around, power, around, 1 / strongest);
   cv.bitwise_not(around, around);
   // keep = 1 on ink, 0 on paper, fading in between.
   around.convertTo(around, -1, -255 / (hi - lo), (255 * hi) / (hi - lo));
+  cv.resize(around, around, new cv.Size(m.cols, m.rows), 0, 0, cv.INTER_LINEAR);
   cv.bitwise_not(m, m);
   cv.multiply(m, around, m, 1 / 255);
   cv.bitwise_not(m, m);
@@ -1464,7 +1468,8 @@ function cleanEdges(m: any) {
 
 function sharpen(cv: CV, pool: Pool, m: any, amount: number, sigma = 1.0) {
   const blur = pool.add(new cv.Mat());
-  cv.GaussianBlur(m, blur, new cv.Size(0, 0), sigma);
+  const k = Math.ceil(sigma * 1.7) * 2 + 1; // the default is wider, slower and looks the same
+  cv.GaussianBlur(m, blur, new cv.Size(k, k), sigma);
   cv.addWeighted(m, 1 + amount, blur, -amount, 0, m);
 }
 
@@ -1616,6 +1621,67 @@ function bwBase(cv: CV, pool: Pool, rgba: any): BwBase {
   return { flat, pictures, natural };
 }
 
+// Grain on a dim photo can leave small pale dots on the paper. A dot goes only
+// if it's tiny, pale, and nowhere near real writing, so full stops, the dots on
+// i's and dotted lines stay.
+function dropSpecks(cv: CV, pool: Pool, work: any, flat: any) {
+  const w: number = work.cols;
+  const h: number = work.rows;
+  const scale = Math.max(w, h) / 2400;
+  const ink = pool.add(new cv.Mat());
+  cv.threshold(work, ink, 250, 255, cv.THRESH_BINARY_INV);
+  const labels = pool.add(new cv.Mat());
+  const stats = pool.add(new cv.Mat());
+  const centres = pool.add(new cv.Mat());
+  const count: number = cv.connectedComponentsWithStats(ink, labels, stats, centres, 8, cv.CV_32S);
+  const small = 320 * scale * scale;
+  const tiny = 10 * scale * scale;
+  const st: Int32Array = stats.data32S;
+  const lb: Int32Array = labels.data32S;
+  const fd: Uint8Array = flat.data;
+  const darkest = new Uint8Array(count).fill(255);
+  for (let i = 0; i < lb.length; i++) if (lb[i] && fd[i] < darkest[lb[i]]) darkest[lb[i]] = fd[i];
+  // A coarse map of where the real writing is.
+  const cell = Math.max(8, Math.round(24 * scale));
+  const cw = Math.ceil(w / cell);
+  const ch = Math.ceil(h / cell);
+  const near = new Uint8Array(cw * ch);
+  const isSmall = (q: number) => st[q * 5 + 4] < small && darkest[q] > 130;
+  for (let i = 0; i < lb.length; i++) {
+    if (lb[i] && !isSmall(lb[i])) near[Math.floor(Math.floor(i / w) / cell) * cw + Math.floor((i % w) / cell)] = 1;
+  }
+  // Broken-up faint letters are small and pale too. Any piece next to writing
+  // counts as writing, and so does the piece next to that, along the line.
+  const spread = 45 * scale * scale;
+  let left: number[] = [];
+  for (let q = 1; q < count; q++) if (isSmall(q)) left.push(q);
+  for (let more = true; more; ) {
+    more = false;
+    const still: number[] = [];
+    for (const q of left) {
+      const cx = Math.floor((st[q * 5] + st[q * 5 + 2] / 2) / cell);
+      const cy = Math.floor((st[q * 5 + 1] + st[q * 5 + 3] / 2) / cell);
+      let writing = false;
+      if (st[q * 5 + 4] >= tiny) {
+        for (let y = Math.max(0, cy - 1); y <= Math.min(ch - 1, cy + 1); y++) {
+          for (let x = Math.max(0, cx - 1); x <= Math.min(cw - 1, cx + 1); x++) if (near[y * cw + x]) writing = true;
+        }
+      }
+      if (!writing) still.push(q);
+      else if (st[q * 5 + 4] >= spread && !near[cy * cw + cx]) {
+        near[cy * cw + cx] = 1;
+        more = true;
+      }
+    }
+    left = still;
+  }
+  if (!left.length) return;
+  const gone = new Uint8Array(count);
+  for (const q of left) gone[q] = 1;
+  const wd: Uint8Array = work.data;
+  for (let i = 0; i < wd.length; i++) if (gone[lb[i]]) wd[i] = 255;
+}
+
 function bwRender(cv: CV, pool: Pool, base: BwBase, brightness: number, contrast: number) {
   const { flat } = base;
   const long = Math.max(flat.cols, flat.rows);
@@ -1656,13 +1722,7 @@ function bwRender(cv: CV, pool: Pool, base: BwBase, brightness: number, contrast
   const td: Uint8Array = local.data;
   const wd: Uint8Array = work.data;
   for (let i = 0; i < wd.length; i++) wd[i] = table[td[i] * 256 + fd[i]];
-  // Drop lone specks: ink with almost no other ink around it. Full stops and
-  // thin lines are well above this.
-  const near = pool.add(new cv.Mat());
-  cv.GaussianBlur(work, near, new cv.Size(0, 0), Math.max(1.5, long / 950));
-  const nd: Uint8Array = near.data;
-  const wd2: Uint8Array = work.data;
-  for (let i = 0; i < wd2.length; i++) if (nd[i] > 226) wd2[i] = 255;
+  dropSpecks(cv, pool, work, flat);
   cleanEdges(work);
   if (base.pictures) blendIn(cv, pool, work, base.natural, base.pictures);
   // Clear specks hugging the very edge (left over from the table's edge).

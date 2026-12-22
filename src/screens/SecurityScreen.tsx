@@ -3,6 +3,7 @@ import { IconBack, IconTrash } from '../components/Icons';
 import { ConfirmSheet, Sheet } from '../components/Sheet';
 import { cryptoAvailable } from '../lib/crypto';
 import { changePasscode, disableLock, enableLock, storageUsed } from '../lib/db';
+import { formatBytes } from '../lib/format';
 
 export const AUTO_LOCK_KEY = 'auto-lock-seconds';
 
@@ -21,10 +22,6 @@ interface Props {
 
 type PassMode = 'enable' | 'change' | 'disable';
 
-function formatBytes(n: number) {
-  if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024))} KB`;
-  return `${(n / 1024 / 1024).toFixed(1)} MB`;
-}
 
 export default function SecurityScreen({ lockOn, onBack, onLockChanged, onEraseAll, say }: Props) {
   const [mode, setMode] = useState<PassMode | null>(null);

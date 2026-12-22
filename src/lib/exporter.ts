@@ -1,12 +1,10 @@
 // Builds PDFs and JPGs from the finished pages. Nothing is added to the pages:
 // no watermark, logo, footer or "scanned by" text, and no app name in the PDF's
 // hidden metadata either.
-import { PDFDocument, rgb } from 'pdf-lib';
-import { edgeColor, reencode } from './image';
-
-// At the top quality setting, use the saved page as it is: compressing it a
-// second time would only lose detail.
-const forExport = (b: Blob, quality: number) => (quality >= 0.95 ? Promise.resolve(b) : reencode(b, quality));
+import { PDFDocument, rgb, type PDFRef } from 'pdf-lib';
+import { pageAt, type Level } from './compress';
+import { edgeColor } from './image';
+import { addTextFont, drawText } from './pdfText';
 import type { Page } from './types';
 
 export type PageSize = 'a4' | 'fit';
@@ -26,21 +24,25 @@ export function safeFileName(name: string): string {
 
 export async function buildPdf(
   pages: Page[],
-  opts: { size: PageSize; quality: number; title: string },
+  opts: { size: PageSize; level: Level; title: string; searchable?: boolean },
   onProgress?: (done: number, total: number) => void,
 ): Promise<Blob> {
   const pdf = await PDFDocument.create({ updateMetadata: false });
   pdf.setTitle(opts.title);
   pdf.setProducer('');
   pdf.setCreator('');
+  let font: PDFRef | null = null;
   for (let i = 0; i < pages.length; i++) {
     const p = pages[i];
-    const jpg = await forExport(p.output, opts.quality);
+    const jpg = await pageAt(p, opts.level);
     const img = await pdf.embedJpg(await jpg.arrayBuffer());
     if (opts.size === 'fit') {
-      const w = (img.width * 72) / FIT_DPI;
-      const h = (img.height * 72) / FIT_DPI;
-      pdf.addPage([w, h]).drawImage(img, { x: 0, y: 0, width: w, height: h });
+      // Page size comes from the full-size scan, so compressing doesn't shrink the page.
+      const w = (p.outputWidth * 72) / FIT_DPI;
+      const h = (p.outputHeight * 72) / FIT_DPI;
+      const page = pdf.addPage([w, h]);
+      page.drawImage(img, { x: 0, y: 0, width: w, height: h });
+      if (opts.searchable && p.words) drawText(pdf, page, (font ??= addTextFont(pdf)), p.words, 0, 0, w, h);
     } else {
       // A4, turned sideways for wide pages, with the scan centred and scaled to fit.
       // Nearly square pages stay upright.
@@ -58,7 +60,10 @@ export async function buildPdf(
         const c = await edgeColor(p.output, gapIsTopBottom ? 'tb' : 'lr');
         page.drawRectangle({ x: 0, y: 0, width: pw, height: ph, color: rgb(c.r, c.g, c.b) });
       }
-      page.drawImage(img, { x: (pw - w) / 2, y: (ph - h) / 2, width: w, height: h });
+      const x = (pw - w) / 2;
+      const y = (ph - h) / 2;
+      page.drawImage(img, { x, y, width: w, height: h });
+      if (opts.searchable && p.words) drawText(pdf, page, (font ??= addTextFont(pdf)), p.words, x, y, w, h);
     }
     onProgress?.(i + 1, pages.length);
   }
@@ -68,12 +73,12 @@ export async function buildPdf(
 
 export async function buildJpgs(
   pages: Page[],
-  quality: number,
+  level: Level,
   onProgress?: (done: number, total: number) => void,
 ): Promise<Blob[]> {
   const out: Blob[] = [];
   for (let i = 0; i < pages.length; i++) {
-    out.push(await forExport(pages[i].output, quality));
+    out.push(await pageAt(pages[i], level));
     onProgress?.(i + 1, pages.length);
   }
   return out;

@@ -77,6 +77,21 @@ function explain(err: unknown): { title: string; detail: string } {
   return { title: "Couldn't start the camera", detail: 'Pick photos from your gallery instead.' };
 }
 
+const AUTO_KEY = 'auto-capture';
+
+// How much of the frame an outline covers, 0..1.
+function outlineArea(q: Corners): number {
+  let a = 0;
+  for (let i = 0; i < 4; i++) {
+    const p = q[i];
+    const n = q[(i + 1) % 4];
+    a += p.x * n.y - n.x * p.y;
+  }
+  return Math.abs(a) / 2;
+}
+
+const outlineShift = (a: Corners, b: Corners) => Math.max(...a.map((p, i) => Math.hypot(p.x - b[i].x, p.y - b[i].y)));
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
@@ -220,6 +235,12 @@ export default function CameraScreen({
   const [live, setLive] = useState<Corners | null>(null);
   const [box, setBox] = useState({ x: 0, y: 0, w: 0, h: 0 });
   const viewRef = useRef<HTMLDivElement>(null);
+  // Takes the photo by itself once a page has been still for a moment.
+  const [auto, setAuto] = useState(() => localStorage.getItem(AUTO_KEY) !== 'off');
+  const autoOn = auto && canTakeStill && !useSystemCam;
+  const [autoCount, setAutoCount] = useState(0); // steady looks in a row
+  // After a photo, wait for the page to change before taking another by itself.
+  const takenFrame = useRef<Float32Array | null>(null);
   const aliveRef = useRef(true);
 
   useEffect(() => {
@@ -313,6 +334,10 @@ export default function CameraScreen({
     if (state.kind !== 'live') return;
     let stop = false;
     let timer = 0;
+    const openedAt = Date.now();
+    let last: Corners | null = null;
+    let calm = 0;
+    let changed = 0;
     const c = document.createElement('canvas');
     const ctx = c.getContext('2d', { willReadFrequently: true })!;
     const tick = async () => {
@@ -325,7 +350,29 @@ export default function CameraScreen({
         ctx.drawImage(v, 0, 0, c.width, c.height);
         try {
           const found = await detectCorners(ctx.getImageData(0, 0, c.width, c.height));
-          if (!stop) setLive(found ? (found.map((p) => ({ x: p.x / c.width, y: p.y / c.height })) as Corners) : null);
+          if (stop) return;
+          const now = found ? (found.map((p) => ({ x: p.x / c.width, y: p.y / c.height })) as Corners) : null;
+          setLive(now);
+          if (takenFrame.current) {
+            const frame = tinyGrey(v, v.videoWidth, v.videoHeight, 32, 32);
+            changed = similarity(frame, takenFrame.current) < 0.8 ? changed + 1 : 0;
+            if (changed >= 2) takenFrame.current = null;
+          }
+          const good =
+            autoRef.current.on &&
+            now &&
+            last &&
+            !takenFrame.current &&
+            Date.now() - openedAt > 1200 &&
+            outlineArea(now) > 0.16 &&
+            outlineShift(now, last) < 0.025;
+          last = now;
+          calm = good ? calm + 1 : 0;
+          setAutoCount(calm);
+          if (calm >= 3) {
+            calm = 0;
+            autoRef.current.take();
+          }
         } catch {
           /* the engine may still be loading */
         }
@@ -356,10 +403,13 @@ export default function CameraScreen({
     systemCamRef.current?.click();
   }
 
-  async function takeStill() {
+  async function takeStill(byItself = false) {
     const v = videoRef.current;
     const track = streamRef.current?.getVideoTracks()[0];
-    if (!v || !track || !ImageCaptureApi) return openSystemCamera();
+    if (!v || !track || !ImageCaptureApi) {
+      if (!byItself) openSystemCamera();
+      return;
+    }
     const caps = capsRef.current;
     const gone = () => !aliveRef.current;
     const tappedAt = Date.now();
@@ -405,6 +455,7 @@ export default function CameraScreen({
       if (!blob.size) throw new Error('empty');
       const upright = await matchPreview(blob, v);
       if (gone()) return;
+      takenFrame.current = tinyGrey(v, v.videoWidth, v.videoHeight, 32, 32);
       deliver(upright);
     } catch {
       if (gone()) return;
@@ -413,7 +464,7 @@ export default function CameraScreen({
       // Browsers only let a page open the camera app shortly after a tap. If
       // we're still inside that window, go straight there so the person
       // doesn't have to tap again.
-      if (Date.now() - tappedAt < 4000) {
+      if (!byItself && Date.now() - tappedAt < 4000) {
         openSystemCamera();
         return;
       }
@@ -431,6 +482,17 @@ export default function CameraScreen({
     if (shot !== 'idle') return;
     if (useSystemCam) openSystemCamera();
     else takeStill();
+  }
+
+  // The page finder above runs on its own timer; give it the latest state.
+  const autoRef = useRef({ on: false, take: () => {} });
+  autoRef.current = { on: autoOn && shot === 'idle', take: () => void takeStill(true) };
+
+  function toggleAuto() {
+    const next = !auto;
+    localStorage.setItem(AUTO_KEY, next ? 'on' : 'off');
+    takenFrame.current = null;
+    setAuto(next);
   }
 
   async function toggleTorch() {
@@ -487,14 +549,20 @@ export default function CameraScreen({
           ? 'Taking photo. Keep still…'
           : notice
             ? notice
+            : autoOn && autoCount > 0
+              ? 'Hold still, taking it now…'
             : batch
               ? batchTotal
                 ? `Page ${batchTotal} taken. Line up the next one.`
-                : 'Batch: tap the button for each page.'
+                : autoOn
+                  ? 'Batch: hold still over each page.'
+                  : 'Batch: tap the button for each page.'
             : live
               ? useSystemCam
                 ? 'Page found. Tap the button to take the photo.'
-                : 'Page found. Tap the button, then hold still.'
+                : autoOn
+                  ? 'Page found. Hold still…'
+                  : 'Page found. Tap the button, then hold still.'
               : 'Point the camera at a page';
 
   return (
@@ -504,6 +572,11 @@ export default function CameraScreen({
           <IconClose />
         </button>
         {pageCount > 0 && !batch && <span className="cam-count">{pageCount} page{pageCount === 1 ? '' : 's'}</span>}
+        {canTakeStill && !useSystemCam && state.kind === 'live' && (
+          <button className={`auto-pill${auto ? ' on' : ''}`} onClick={toggleAuto} aria-pressed={auto}>
+            Auto {auto ? 'on' : 'off'}
+          </button>
+        )}
         {torchOk && state.kind === 'live' ? (
           <button
             className={`icon-btn light${torchOn ? ' on' : ''}`}

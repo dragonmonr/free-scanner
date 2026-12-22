@@ -81,5 +81,6 @@ export function processPage(
   lens?: number,
   extras?: Extras,
 ): Promise<ImageData> {
-  return call({ type: 'process', image, corners, maxSize, lens, extras, ...o });
+  // Hands the pixels over instead of copying them, so `image` can't be used afterwards.
+  return call({ type: 'process', image, corners, maxSize, lens, extras, ...o }, [image.data.buffer]);
 }

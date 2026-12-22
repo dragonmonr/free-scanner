@@ -10,15 +10,15 @@ No ads, no tracking, no watermarks and no limits.
 
 ## What it does
 
-1. **Capture**: use the rear camera or pick photos from your gallery. If the camera can't start, the app says why and offers the gallery instead. While the camera is open, an orange outline shows when it has found the page. The shutter always takes a real full-resolution photo, never a frame from the preview. On Android (Chrome), the app waits until you hold still, focuses, then takes the photo itself. Safari on iPhone and iPad doesn't let web pages do that, so there **Scan** opens the device's own camera straight away (one tap, no extra in-app camera step). Either way you get the same full-size, focused photo. Tap the preview to focus on a spot, and use the lightning button to turn on the light where the phone supports it.
+1. **Capture**: use the rear camera or pick photos from your gallery. If the camera can't start, the app says why and offers the gallery instead. While the camera is open, an orange outline shows when it has found the page. The shutter always takes a real full-resolution photo, never a frame from the preview. On Android (Chrome), the app waits until you hold still, focuses, then takes the photo. With **Auto** on, it does this by itself once the page has been still for about a second; tap **Auto** to turn that off. Safari on iPhone and iPad doesn't let web pages do that, so there **Scan** opens the device's own camera straight away (one tap, no extra in-app camera step). Either way you get the same full-size, focused photo. Tap the preview to focus on a spot, and use the lightning button to turn on the light where the phone supports it.
    **Batch scan** takes many pages in a row. On Android the camera stays open until you tap **Done**. On iPhone and iPad, tap **Next page** between photos. Pages are cropped and cleaned up automatically, and you can fix any of them afterwards.
 2. **Find the edges**: the four corners are detected automatically. You can drag them, and a magnifier appears under your finger. If no page is found, the corners start at the edges of the whole photo.
-3. **Flatten**: the page is straightened with a perspective correction.
-4. **Filters**: Original, Auto Enhance (evens out shadows, whitens the paper, sharpens text), Greyscale and Black & White, plus brightness, contrast and rotate, all with a live preview.
+3. **Flatten**: the page is straightened with a perspective correction. Curved book pages are flattened by following the lines of text, and fingertips at the edge of the page are painted out. You can switch either one off on the Adjust screen.
+4. **Filters**: Original, Auto Enhance (evens out shadows, whitens the paper, sharpens text, and leaves photos, logos and highlighter in their own colours), Greyscale and Black & White, plus brightness, contrast and rotate, all with a live preview.
 5. **Pages**: put several scans in one document. Press and hold a page and drag it to change the order (the arrows under each page work too). Tap a page to see it full screen, where you can pinch or double-tap to zoom, swipe between pages, and open **Crop & filter** to re-edit it.
 6. **Text (OCR)**: English, Malay and Simplified Chinese. A progress bar shows while it reads. The text box is editable, and you can copy it or download it as a .txt file.
-7. **Export**: a multi-page PDF (A4 or fit to image) or JPGs. You choose the file name and quality. Nothing is ever added to your pages.
-8. **Library**: documents are saved on the device with a thumbnail, name and date. You can search, rename and delete them.
+7. **Export**: a multi-page PDF (A4 or fit to image) or JPGs. You choose the file name and see the size in MB before you save: Best, Smaller, Smallest, or **Fit under a limit** (1 to 20 MB). Turn on **Searchable text** and the words in the PDF can be searched, selected and copied. Nothing is ever added to your pages.
+8. **Library**: documents are saved on the device with a thumbnail, name, date and size. **Free up space** inside a document compresses it. You can search, rename and delete them.
 
 It installs on the home screen like an app and works offline once you've opened it.
 
@@ -85,13 +85,13 @@ It then opens full screen with its own icon, and keeps working offline after the
 
 Use a real receipt on a dark table, photographed at an angle.
 
-1. **Capture**: tap **Scan**. Allow the camera. Point it at the receipt and wait for the orange outline and the "Page found" message, then tap the round button and hold still until it says the photo is taken. On iPhone and iPad, **Scan** opens the camera app directly; take the photo and tap **Use Photo**. **Retake** opens it again. Also try **Gallery**. To test the fallback, deny camera permission: you should get a clear message and a **Choose photos** button.
+1. **Capture**: tap **Scan**. Allow the camera. Point it at the receipt and wait for the orange outline and the "Page found" message, then hold still. With **Auto** on it takes the photo by itself; otherwise tap the round button. On iPhone and iPad, **Scan** opens the camera app directly; take the photo and tap **Use Photo**. **Retake** opens it again. Also try **Gallery**. To test the fallback, deny camera permission: you should get a clear message and a **Choose photos** button.
 2. **Edge detection**: on the Crop screen the corners should sit on the receipt's corners. Drag one; a magnifier shows under your finger. Try **Whole photo** and **Auto detect**. A photo with no page in it should show "Couldn't find the page edges".
 3. **Flatten**: tap **Next**. The receipt should look straight, as if scanned.
 4. **Filters**: switch between the four filters. **Auto Enhance** should remove the shadow and make the paper white. Move the sliders and rotate. The preview updates as you go.
 5. **Pages**: tap **Done**, then **Add page** to scan another. Press and hold a page, then drag it to a new spot; the arrows also move it one place. Tap a page to open it full screen: pinch or double-tap to zoom, swipe to the next page, and use **Crop & filter** or **Delete**. The phone's Back button closes it.
 6. **Text**: tap **Get text**, tick the languages on the page, then **Read text**. The first run downloads the language data (a few MB) and later runs are faster. Edit the text, tap **Copy**, and paste it somewhere. Try **.txt**.
-7. **Export**: tap **Export**. Choose PDF, A4 or Fit to image, and the quality, then **Download** (or **Share** to send it straight to WhatsApp, email or Files). Open the PDF: it should have one page per scan and nothing added.
+7. **Export**: tap **Export**. Choose PDF, A4 or Fit to image, and a file size, then **Download** (or **Share** to send it straight to WhatsApp, email or Files). Open the PDF: it should have one page per scan and nothing added.
 8. **Library**: go back. The document is listed with its thumbnail, name and date. Search for it, rename it from the ⋮ menu, close the browser and reopen it (it's still there), then delete it.
 
 ## How it's built
@@ -102,7 +102,7 @@ Use a real receipt on a dark table, photographed at an angle.
 - [pdf-lib](https://pdf-lib.js.org/) for PDFs
 - IndexedDB for saved documents (`src/lib/db.ts`)
 - vite-plugin-pwa for install and offline support
-- Large photos are shrunk to at most 3000 px on the long side before processing (`MAX_SOURCE_SIZE` in `src/config.ts`).
+- Large photos are shrunk to at most 4000 px on the long side before processing (`MAX_SOURCE_SIZE` in `src/config.ts`).
 
 ```
 src/
@@ -112,6 +112,8 @@ src/
   lib/pages.ts         photo → finished page
   lib/ocr.ts           text recognition
   lib/exporter.ts      PDF / JPG export
+  lib/compress.ts      file sizes and compression
+  lib/pdfText.ts       invisible text layer for searchable PDFs
   lib/db.ts            saved documents
   screens/             Home, Camera, Crop, Adjust, Document, Text, Export
 public/_headers        security headers (blocks sending data to other sites)
