@@ -127,7 +127,7 @@ export default function App() {
       case 'camera':
         return docRef.current?.pages.length ? { name: 'document' } : { name: 'home' };
       case 'crop':
-        if (v.draft.pageId || scanWithSystemCamera) {
+        if (v.draft.pageId || scanWithSystemCamera()) {
           return docRef.current?.pages.length ? { name: 'document' } : { name: 'home' };
         }
         return { name: 'camera' };
@@ -243,7 +243,7 @@ export default function App() {
   // Scan: the in-app camera, or on iPhone/iPad the device's own camera,
   // which takes a proper full-size photo in one step.
   function startScan() {
-    if (scanWithSystemCamera) openSystemCamera((f) => openPhoto(f));
+    if (scanWithSystemCamera()) openSystemCamera((f) => openPhoto(f));
     else go({ name: 'camera' });
   }
 
@@ -410,7 +410,7 @@ export default function App() {
           key={view.draft.source.size + ':' + (view.draft.pageId ?? 'new')}
           draft={view.draft}
           onBack={back}
-          onRetake={editing || !scanWithSystemCamera ? undefined : startScan}
+          onRetake={editing || !scanWithSystemCamera() ? undefined : startScan}
           backLabel={editing ? 'Cancel' : 'Retake'}
           onNext={(corners) => {
             const draft = { ...view.draft, edit: { ...view.draft.edit, corners } };

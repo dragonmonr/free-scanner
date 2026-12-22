@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { IconClose, IconImage, IconTorch } from '../components/Icons';
 import { detectCorners } from '../lib/cvClient';
 import { canvasToBlob } from '../lib/image';
+import { rememberStillPhotoFailed } from '../lib/systemCamera';
 import type { Corners } from '../lib/types';
 
 interface Props {
@@ -338,6 +339,7 @@ export default function CameraScreen({ onPhoto, onFiles, onClose, pageCount }: P
     if (!v || !track || !ImageCaptureApi) return openSystemCamera();
     const caps = capsRef.current;
     const gone = () => !aliveRef.current;
+    const tappedAt = Date.now();
     try {
       setNotice('');
       // 1. Wait for the hands to settle.
@@ -384,7 +386,15 @@ export default function CameraScreen({ onPhoto, onFiles, onClose, pageCount }: P
     } catch {
       if (gone()) return;
       setUseSystemCam(true);
-      setNotice("This phone wouldn't take a full photo here. Tap the button again to use your camera app.");
+      if (navigator.maxTouchPoints > 0) rememberStillPhotoFailed();
+      // Browsers only let a page open the camera app shortly after a tap. If
+      // we're still inside that window, go straight there so the person
+      // doesn't have to tap again.
+      if (Date.now() - tappedAt < 4000) {
+        openSystemCamera();
+        return;
+      }
+      setNotice("This phone wouldn't take a full photo here. Tap the button to use your camera app instead.");
     } finally {
       if (aliveRef.current) setShot('idle');
       // Go back to focusing by itself for the next page.
