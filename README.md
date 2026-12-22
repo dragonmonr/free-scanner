@@ -11,6 +11,7 @@ No ads, no tracking, no watermarks and no limits.
 ## What it does
 
 1. **Capture**: use the rear camera or pick photos from your gallery. If the camera can't start, the app says why and offers the gallery instead. While the camera is open, an orange outline shows when it has found the page. The shutter always takes a real full-resolution photo, never a frame from the preview. On Android (Chrome), the app waits until you hold still, focuses, then takes the photo itself. Safari on iPhone and iPad doesn't let web pages do that, so there **Scan** opens the device's own camera straight away (one tap, no extra in-app camera step). Either way you get the same full-size, focused photo. Tap the preview to focus on a spot, and use the lightning button to turn on the light where the phone supports it.
+   **Batch scan** takes many pages in a row. On Android the camera stays open until you tap **Done**. On iPhone and iPad, tap **Next page** between photos. Pages are cropped and cleaned up automatically, and you can fix any of them afterwards.
 2. **Find the edges**: the four corners are detected automatically. You can drag them, and a magnifier appears under your finger. If no page is found, the corners start at the edges of the whole photo.
 3. **Flatten**: the page is straightened with a perspective correction.
 4. **Filters**: Original, Auto Enhance (evens out shadows, whitens the paper, sharpens text), Greyscale and Black & White, plus brightness, contrast and rotate, all with a live preview.

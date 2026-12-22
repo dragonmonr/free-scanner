@@ -181,3 +181,10 @@ export const IconTorch = (p: P) => (
     <path d="M13 2 5 13h6l-1 9 8-11h-6l1-9z" />
   </Svg>
 );
+
+export const IconStack = (p: P) => (
+  <Svg {...p}>
+    <rect x="7" y="3" width="13" height="15" rx="2" />
+    <path d="M4 7v12a2 2 0 0 0 2 2h10" />
+  </Svg>
+);

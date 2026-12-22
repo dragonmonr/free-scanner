@@ -19,6 +19,7 @@ interface Props {
   onBack: () => void;
   onRename: (name: string) => void;
   onAddScan: () => void;
+  onAddBatch: () => void;
   onAddFiles: (files: File[]) => void;
   onViewPage: (index: number) => void;
   onMovePage: (from: number, to: number) => void;
@@ -252,6 +253,15 @@ export default function DocumentScreen(p: Props) {
             }}
           >
             Scan with camera
+          </button>
+          <button
+            className="btn block"
+            onClick={() => {
+              setAdding(false);
+              p.onAddBatch();
+            }}
+          >
+            Scan several pages in a row
           </button>
           <button
             className="btn block"

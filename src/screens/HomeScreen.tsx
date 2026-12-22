@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from 'react';
-import { EmptyArt, IconEdit, IconImage, IconLock, IconMore, IconScan, IconShield, IconTrash } from '../components/Icons';
+import { EmptyArt, IconEdit, IconImage, IconLock, IconMore, IconScan, IconShield, IconStack, IconTrash } from '../components/Icons';
 import { ConfirmSheet, RenameSheet, Sheet } from '../components/Sheet';
 import { Thumb } from '../components/Thumb';
 import { APP_NAME } from '../config';
@@ -9,6 +9,7 @@ interface Props {
   docs: DocSummary[] | null;
   error: string | null;
   onScan: () => void;
+  onBatchScan: () => void;
   onImport: (files: File[]) => void;
   onOpen: (id: string) => void;
   onRename: (id: string, name: string) => void;
@@ -28,7 +29,7 @@ function when(ts: number) {
   return dateFmt.format(d);
 }
 
-export default function HomeScreen({ docs, error, onScan, onImport, onOpen, onRename, onDelete, onSecurity, lockOn, onLockNow }: Props) {
+export default function HomeScreen({ docs, error, onScan, onBatchScan, onImport, onOpen, onRename, onDelete, onSecurity, lockOn, onLockNow }: Props) {
   const [q, setQ] = useState('');
   const [menu, setMenu] = useState<DocSummary | null>(null);
   const [renaming, setRenaming] = useState<DocSummary | null>(null);
@@ -125,9 +126,14 @@ export default function HomeScreen({ docs, error, onScan, onImport, onOpen, onRe
         <button className="scan-big" onClick={onScan}>
           <IconScan /> Scan
         </button>
-        <button className="btn ghost" onClick={() => fileRef.current?.click()}>
-          <IconImage /> Import photos
-        </button>
+        <div className="dock-row">
+          <button className="btn ghost" onClick={onBatchScan}>
+            <IconStack /> Batch scan
+          </button>
+          <button className="btn ghost" onClick={() => fileRef.current?.click()}>
+            <IconImage /> Import photos
+          </button>
+        </div>
         <div className="privacy-note">Your scans never leave this device.</div>
       </div>
 
