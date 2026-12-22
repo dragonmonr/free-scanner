@@ -1,6 +1,6 @@
 // Turns a photo plus edit settings into a finished page.
 import { DETECT_SIZE, MAX_PAGE_SIZE, REFINE_SIZE } from '../config';
-import { detectCorners, processPage, refineCorners } from './cvClient';
+import { detectCorners, processPage, refineCorners, warmUp } from './cvClient';
 import {
   blobToImageData,
   canvasToBlob,
@@ -37,6 +37,9 @@ export const defaultEdit = (corners: Corners): PageEdit => ({
 
 /** Finds the page in a photo. Returns full-image corners if nothing is found. */
 export async function findPage(source: Blob | HTMLCanvasElement, width: number, height: number) {
+  // Without the engine nothing can be cropped. Say so instead of quietly
+  // keeping the whole photo, table and all.
+  await warmUp();
   try {
     const small = await blobToImageData(source, DETECT_SIZE);
     const found = await detectCorners(small);

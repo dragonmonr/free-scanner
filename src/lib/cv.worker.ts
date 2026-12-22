@@ -22,7 +22,16 @@ let cvPromise: Promise<CV> | null = null;
 function loadCv(): Promise<CV> {
   if (!cvPromise) {
     cvPromise = (async () => {
-      scope.importScripts('/vendor/opencv/opencv.js');
+      // A dropped connection shouldn't cost anyone a scan, so try a few times.
+      for (let tries = 1; ; tries++) {
+        try {
+          scope.importScripts('/vendor/opencv/opencv.js');
+          break;
+        } catch (e) {
+          if (tries >= 4) throw new Error("The scanner engine didn't load. Check your connection and try again.", { cause: e });
+          await new Promise((r) => setTimeout(r, 700 * tries));
+        }
+      }
       let cv = scope.cv;
       if (cv && typeof cv.then === 'function') {
         cv = await cv;

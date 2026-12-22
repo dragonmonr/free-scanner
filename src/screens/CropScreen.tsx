@@ -118,6 +118,8 @@ export default function CropScreen({ draft, onBack, onRetake, onNext, nextLabel 
       const r = await findPage(draft.source, draft.width, draft.height);
       setCorners(r.corners);
       setDetected(r.detected);
+    } catch {
+      setDetected(false); // the engine isn't loaded; corners can still be dragged
     } finally {
       setDetecting(false);
     }
