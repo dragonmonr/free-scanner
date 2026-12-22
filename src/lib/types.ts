@@ -23,6 +23,8 @@ export interface Page {
   source: Blob;
   sourceWidth: number;
   sourceHeight: number;
+  /** Lens focal length as a fraction of the photo's diagonal, if the photo said. */
+  lens?: number;
   edit: PageEdit;
   /** The finished, flattened and filtered page. */
   output: Blob;
@@ -53,7 +55,7 @@ export type WorkerRequest =
   | { type: 'init' }
   | { type: 'detect'; image: ImageData }
   | { type: 'refine'; image: ImageData; corners: Corners }
-  | { type: 'warp'; image: ImageData; corners: Corners; maxSize: number }
+  | { type: 'warp'; image: ImageData; corners: Corners; maxSize: number; lens?: number }
   | {
       type: 'filter';
       image: ImageData;
@@ -69,6 +71,7 @@ export type WorkerRequest =
       image: ImageData;
       corners: Corners;
       maxSize: number;
+      lens?: number;
       filter: FilterMode;
       brightness: number;
       contrast: number;

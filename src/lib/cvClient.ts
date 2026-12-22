@@ -58,8 +58,8 @@ export function refineCorners(image: ImageData, corners: Corners): Promise<Corne
   return call({ type: 'refine', image, corners });
 }
 
-export function warpPage(image: ImageData, corners: Corners, maxSize: number): Promise<ImageData> {
-  return call({ type: 'warp', image, corners, maxSize });
+export function warpPage(image: ImageData, corners: Corners, maxSize: number, lens?: number): Promise<ImageData> {
+  return call({ type: 'warp', image, corners, maxSize, lens });
 }
 
 export interface FilterOptions {
@@ -78,6 +78,7 @@ export function processPage(
   corners: Corners,
   maxSize: number,
   o: FilterOptions,
+  lens?: number,
 ): Promise<ImageData> {
-  return call({ type: 'process', image, corners, maxSize, ...o });
+  return call({ type: 'process', image, corners, maxSize, lens, ...o });
 }

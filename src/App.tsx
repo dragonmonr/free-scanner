@@ -196,8 +196,27 @@ export default function App() {
   exportingRef.current = exporting;
 
   // ---------- App lock ----------
+  const batchChain = useRef<Promise<void>>(Promise.resolve());
+  const batchSave = useRef<Promise<void>>(Promise.resolve());
+  const batchPending = useRef(0);
+  const lockedRef = useRef(locked);
+  lockedRef.current = locked;
   const lockNow = useCallback(() => {
-    lock();
+    lockedRef.current = true;
+    // Batch photos still being worked on are saved (encrypted) first. The lock
+    // screen is already up by then; the key goes as soon as they're done.
+    if (batchPending.current > 0) {
+      batchChain.current
+        .then(() => batchSave.current)
+        .finally(() => {
+          if (!lockedRef.current) return;
+          lock();
+          setDoc(null);
+          setDocs(null);
+        });
+    } else {
+      lock();
+    }
     setExporting(false);
     setDoc(null);
     setDocs(null);
@@ -261,7 +280,6 @@ export default function App() {
   // Photos are cropped and cleaned up automatically, one after another in the
   // background, while the person keeps taking pictures.
   const [batch, setBatch] = useState({ pending: 0, added: 0, failed: 0 });
-  const batchChain = useRef<Promise<void>>(Promise.resolve());
   const batchDocRef = useRef<ScanDoc | null>(null);
   const batchFailed = useRef(0);
 
@@ -278,6 +296,7 @@ export default function App() {
   }
 
   function addBatchPhoto(file: Blob) {
+    batchPending.current++;
     setBatch((b) => ({ ...b, pending: b.pending + 1 }));
     batchChain.current = batchChain.current.then(async () => {
       try {
@@ -286,13 +305,16 @@ export default function App() {
         const cur = docRef.current && docRef.current.id === mine.id ? docRef.current : mine;
         const next = { ...cur, pages: [...cur.pages, page] };
         batchDocRef.current = next;
-        await commit(next);
+        // Saved in the background so the next photo can start straight away.
+        batchSave.current = commit(next);
         // Left the batch already (e.g. back to the library): don't keep it open.
         if (viewRef.current.name === 'home') setDoc(null);
         setBatch((b) => ({ ...b, pending: b.pending - 1, added: b.added + 1 }));
       } catch {
         batchFailed.current++;
         setBatch((b) => ({ ...b, pending: b.pending - 1, failed: b.failed + 1 }));
+      } finally {
+        batchPending.current--;
       }
     });
   }
@@ -300,6 +322,7 @@ export default function App() {
   async function finishBatch() {
     setBusy('Finishing your pages…');
     await batchChain.current;
+    await batchSave.current;
     setBusy(null);
     const d = batchDocRef.current;
     const failed = batchFailed.current;

@@ -383,26 +383,64 @@ function refine(cv: CV, img: ImageData, q: Corners): Corners {
         nx = -nx;
         ny = -ny;
       }
-      const pts: Pt[] = [];
+      const strongest: Pt[] = [];
+      const outermost: Pt[] = [];
       const samples = 48;
       for (let k = 0; k <= samples; k++) {
         const t = 0.08 + (0.84 * k) / samples; // stay away from the corners
         const x = a.x + (b.x - a.x) * t;
         const y = a.y + (b.y - a.y) * t;
-        // Paper is inside, background outside: find the strongest change along the normal.
+        const mags: number[] = [];
         let best = 0;
         let bestS = 0;
         for (let s2 = -R; s2 <= R; s2++) {
           const diff = at(x + (s2 - 1.5) * nx, y + (s2 - 1.5) * ny) - at(x + (s2 + 1.5) * nx, y + (s2 + 1.5) * ny);
           const mag = Math.abs(diff);
+          mags.push(mag);
           if (mag > best) {
             best = mag;
             bestS = s2;
           }
         }
-        if (best >= 14) pts.push({ x: x + bestS * nx, y: y + bestS * ny });
+        if (best < 14) continue;
+        strongest.push({ x: x + bestS * nx, y: y + bestS * ny });
+        // Bold print near the edge can stand out more than the edge itself, so
+        // also note the first clear change met when coming in from outside.
+        for (let j = mags.length - 1; j >= 0; j--) {
+          if (mags[j] >= Math.max(14, best * 0.4) && mags[j] >= (mags[j - 1] ?? 0) && mags[j] >= (mags[j + 1] ?? 0)) {
+            outermost.push({ x: x + (j - R) * nx, y: y + (j - R) * ny });
+            break;
+          }
+        }
       }
-      lines.push(fitLine(pts));
+      // The paper's edge runs the whole length of the side; a line of print
+      // doesn't. Keep whichever fit follows a real edge for longest.
+      const follows = (l: Line | null) => {
+        if (!l) return 0;
+        let light = 0;
+        let dark = 0;
+        for (let k = 0; k <= 60; k++) {
+          const t = 0.02 + (0.96 * k) / 60;
+          const x = a.x + (b.x - a.x) * t;
+          const y = a.y + (b.y - a.y) * t;
+          const hit = intersect(l, { px: x, py: y, dx: nx, dy: ny });
+          if (!hit || Math.hypot(hit.x - x, hit.y - y) > R * 1.5) continue;
+          let step = 0;
+          for (let o = -1.5; o <= 1.5; o += 0.75) {
+            const d = at(hit.x + (o - 1.5) * nx, hit.y + (o - 1.5) * ny) - at(hit.x + (o + 1.5) * nx, hit.y + (o + 1.5) * ny);
+            if (Math.abs(d) > Math.abs(step)) step = d;
+          }
+          if (step >= 12) light++;
+          else if (step <= -12) dark++;
+        }
+        return Math.max(light, dark);
+      };
+      const l1 = fitLine(strongest);
+      const l2 = fitLine(outermost);
+      const f1 = follows(l1);
+      const f2 = follows(l2);
+      const line = f2 >= f1 ? l2 : l1;
+      lines.push(Math.max(f1, f2) >= 61 * 0.4 ? line : null);
     }
     const out = q.map((p) => ({ ...p })) as Corners;
     for (let i = 0; i < 4; i++) {
@@ -419,10 +457,54 @@ function refine(cv: CV, img: ImageData, q: Corners): Corners {
   }
 }
 
-function outputSize(c: Corners, maxSize: number, minSize = 0) {
+// The page's true shape (height / width). A sheet shot at an angle looks
+// shorter than it is, so its side lengths in the photo can't be trusted: an
+// angled A4 page can measure as a square. The four corners plus the lens tell
+// us how the sheet was tilted, and from that its real proportions.
+const A4_RATIO = Math.SQRT2;
+const TYPICAL_LENS = 0.6; // main camera of most phones (about 26 mm)
+
+function pageRatio(c: Corners, imgW: number, imgH: number, measured: number, lens?: number): number {
+  const diag = Math.hypot(imgW, imgH);
+  const [p0, p1, p2, p3] = c.map((p) => ({ x: (p.x - imgW / 2) / diag, y: (p.y - imgH / 2) / diag }));
+  // Perspective map from a unit square to the four corners.
+  const dx1 = p1.x - p2.x;
+  const dx2 = p3.x - p2.x;
+  const dy1 = p1.y - p2.y;
+  const dy2 = p3.y - p2.y;
+  const sx = p0.x - p1.x + p2.x - p3.x;
+  const sy = p0.y - p1.y + p2.y - p3.y;
+  const den = dx1 * dy2 - dx2 * dy1;
+  if (Math.abs(den) < 1e-9) return measured;
+  const g = (sx * dy2 - dx2 * sy) / den;
+  const h = (dx1 * sy - sx * dy1) / den;
+  const a = { x: p1.x - p0.x + g * p1.x, y: p1.y - p0.y + g * p1.y, z: g };
+  const b = { x: p3.x - p0.x + h * p3.x, y: p3.y - p0.y + h * p3.y, z: h };
+  const ratioFor = (f: number) => Math.hypot(b.x / f, b.y / f, b.z) / Math.hypot(a.x / f, a.y / f, a.z);
+  // With no lens info, the corners themselves reveal it when the page is
+  // tilted both ways; otherwise assume a normal phone camera.
+  let f = lens ?? TYPICAL_LENS;
+  if (!lens && Math.abs(g * h) > 0.02) {
+    const est = Math.sqrt(-(a.x * b.x + a.y * b.y) / (g * h));
+    if (est > 0.45 && est < 1.5) f = est;
+  }
+  const r = ratioFor(f);
+  if (!Number.isFinite(r) || r > measured * 2.2 || r < measured / 2.2) return measured;
+  // Paper this close to A4 is A4; small errors come from the corners.
+  const near = lens ? 0.04 : 0.055;
+  if (Math.abs(r / A4_RATIO - 1) < near) return A4_RATIO;
+  if (Math.abs(r * A4_RATIO - 1) < near) return 1 / A4_RATIO;
+  return r;
+}
+
+function outputSize(c: Corners, maxSize: number, minSize: number, imgW: number, imgH: number, lens?: number) {
   const [tl, tr, br, bl] = c;
   let w = Math.max(dist(tl, tr), dist(bl, br));
   let h = Math.max(dist(tl, bl), dist(tr, br));
+  // Stretch the shortened side back to its real length (never lose detail).
+  const ratio = pageRatio(c, imgW, imgH, h / w, lens);
+  if (h / w < ratio) h = w * ratio;
+  else w = h / ratio;
   const long = Math.max(w, h);
   // A page that filled only part of the photo comes out small. Give it more
   // pixels (up to double) so text edges stay smooth after cleanup, instead of
@@ -434,8 +516,8 @@ function outputSize(c: Corners, maxSize: number, minSize = 0) {
   return { w, h };
 }
 
-function warp(cv: CV, pool: Pool, src: any, c: Corners, maxSize: number, minSize = 0) {
-  const { w, h } = outputSize(c, maxSize, minSize);
+function warp(cv: CV, pool: Pool, src: any, c: Corners, maxSize: number, minSize: number, lens?: number) {
+  const { w, h } = outputSize(c, maxSize, minSize, src.cols, src.rows, lens);
   const from = pool.add(
     cv.matFromArray(4, 1, cv.CV_32FC2, [c[0].x, c[0].y, c[1].x, c[1].y, c[2].x, c[2].y, c[3].x, c[3].y]),
   );
@@ -464,7 +546,52 @@ function flattenChannel(cv: CV, pool: Pool, ch: any) {
   cv.resize(small, bg, new cv.Size(ch.cols, ch.rows), 0, 0, cv.INTER_LINEAR);
   const out = pool.add(new cv.Mat());
   cv.divide(ch, bg, out, 255, -1);
+  cleanPaper(cv, pool, out);
   return out;
+}
+
+// Removes camera grain from blank paper. Single dark specks look like ink on
+// their own, but not next to their neighbours: wherever the surroundings
+// average out to paper, the pixel is set to pure white. Ink is left alone.
+function cleanPaper(cv: CV, pool: Pool, m: any) {
+  const d: Uint8Array = m.data;
+  const hist = new Float64Array(256);
+  let n = 0;
+  for (let i = 0; i < d.length; i += 13) {
+    hist[d[i]]++;
+    n++;
+  }
+  // The most common light tone is the paper.
+  let paper = 0;
+  let most = 0;
+  for (let v = 185; v < 254; v++) {
+    const near = hist[v - 1] + hist[v] + hist[v + 1];
+    if (near > most) {
+      most = near;
+      paper = v;
+    }
+  }
+  let share = 0;
+  let spread = 0;
+  let below = 0;
+  for (let v = Math.max(0, paper - 24); v <= 255; v++) {
+    share += hist[v];
+    if (v <= paper) {
+      spread += hist[v] * (paper - v) ** 2;
+      below += hist[v];
+    }
+  }
+  if (share < n * 0.3) return; // a picture, not a page of text
+  const grain = Math.sqrt(spread / Math.max(1, below));
+  const hi = paper - Math.max(3, grain * 0.8);
+  const lo = hi - Math.max(8, grain * 1.4);
+  const around = pool.add(new cv.Mat());
+  cv.GaussianBlur(m, around, new cv.Size(0, 0), Math.max(1.4, Math.max(m.cols, m.rows) / 1400));
+  // keep = 1 on ink, 0 on paper, fading in between.
+  around.convertTo(around, -1, -255 / (hi - lo), (255 * hi) / (hi - lo));
+  cv.bitwise_not(m, m);
+  cv.multiply(m, around, m, 1 / 255);
+  cv.bitwise_not(m, m);
 }
 
 // Tone curve for scans: anything at or above `white` becomes pure paper white
@@ -710,7 +837,7 @@ async function handle(req: WorkerRequest): Promise<{ result: unknown; transfer: 
   try {
     if (req.type === 'warp') {
       const src = pool.add(cv.matFromImageData(req.image));
-      const out = toImageData(warp(cv, pool, src, req.corners, req.maxSize, req.maxSize));
+      const out = toImageData(warp(cv, pool, src, req.corners, req.maxSize, req.maxSize, req.lens));
       return { result: out, transfer: [out.data.buffer] };
     }
     if (req.type === 'filter') {
@@ -746,7 +873,7 @@ async function handle(req: WorkerRequest): Promise<{ result: unknown; transfer: 
     }
     if (req.type === 'process') {
       const src = pool.add(cv.matFromImageData(req.image));
-      const flat = warp(cv, pool, src, req.corners, req.maxSize, Math.min(req.maxSize, 2400));
+      const flat = warp(cv, pool, src, req.corners, req.maxSize, Math.min(req.maxSize, 2400), req.lens);
       const filtered = applyFilter(cv, pool, flat, req.filter, req.brightness, req.contrast);
       const out = toImageData(rotate(cv, pool, filtered, req.rotation));
       return { result: out, transfer: [out.data.buffer] };
