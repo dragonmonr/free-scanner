@@ -4,6 +4,10 @@
 
 const hasStillCapture = typeof (window as unknown as { ImageCapture?: unknown }).ImageCapture === 'function';
 const isTouchDevice = typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0;
+// iPhone, iPod and iPad (iPads say they're a Mac, but Macs have no touch screen).
+const isApple =
+  typeof navigator !== 'undefined' &&
+  (/iP(hone|od|ad)/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1));
 
 // Some Android phones have the feature but refuse to use it. Once that has
 // happened on this device, Scan goes straight to the camera app from then on.
@@ -27,7 +31,8 @@ export function rememberStillPhotoFailed() {
 
 /** True when Scan should go straight to the device's own camera app. */
 export function scanWithSystemCamera(): boolean {
-  return isTouchDevice && (!hasStillCapture || stillFailedBefore());
+  // On iPhone and iPad the device's own camera is always the one-step route.
+  return isApple || (isTouchDevice && (!hasStillCapture || stillFailedBefore()));
 }
 
 let input: HTMLInputElement | null = null;

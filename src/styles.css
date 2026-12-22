@@ -1410,3 +1410,10 @@ body.concealed #root {
     padding: 8px 24px 28px;
   }
 }
+
+.app-version {
+  text-align: center;
+  font-size: 0.8rem;
+  color: var(--muted);
+  margin: 8px 0 24px;
+}
