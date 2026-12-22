@@ -14,6 +14,7 @@ import {
   saveDoc,
 } from './lib/db';
 import { longestSide, makeThumb, THUMB_SIZE, uid } from './lib/image';
+import { openSystemCamera, scanWithSystemCamera } from './lib/systemCamera';
 import { draftFromFile, draftFromPage, renderDraft, type Draft } from './lib/pages';
 import type { DocSummary, Page, ScanDoc } from './lib/types';
 import AdjustScreen from './screens/AdjustScreen';
@@ -126,7 +127,10 @@ export default function App() {
       case 'camera':
         return docRef.current?.pages.length ? { name: 'document' } : { name: 'home' };
       case 'crop':
-        return v.draft.pageId ? { name: 'document' } : { name: 'camera' };
+        if (v.draft.pageId || scanWithSystemCamera) {
+          return docRef.current?.pages.length ? { name: 'document' } : { name: 'home' };
+        }
+        return { name: 'camera' };
       case 'adjust':
         return { name: 'crop', draft: v.draft };
       case 'security':
@@ -236,6 +240,13 @@ export default function App() {
   }
 
   // ---------- Adding pages ----------
+  // Scan: the in-app camera, or on iPhone/iPad the device's own camera,
+  // which takes a proper full-size photo in one step.
+  function startScan() {
+    if (scanWithSystemCamera) openSystemCamera((f) => openPhoto(f));
+    else go({ name: 'camera' });
+  }
+
   async function openPhoto(file: Blob) {
     setBusy('Finding the page…');
     try {
@@ -379,7 +390,7 @@ export default function App() {
         <HomeScreen
           docs={docs}
           error={libError}
-          onScan={() => go({ name: 'camera' })}
+          onScan={startScan}
           onImport={importFiles}
           onOpen={openDoc}
           onRename={rename}
@@ -399,6 +410,7 @@ export default function App() {
           key={view.draft.source.size + ':' + (view.draft.pageId ?? 'new')}
           draft={view.draft}
           onBack={back}
+          onRetake={editing || !scanWithSystemCamera ? undefined : startScan}
           backLabel={editing ? 'Cancel' : 'Retake'}
           onNext={(corners) => {
             const draft = { ...view.draft, edit: { ...view.draft.edit, corners } };
@@ -425,7 +437,7 @@ export default function App() {
           doc={doc}
           onBack={() => go({ name: 'home' })}
           onRename={(name) => commit({ ...doc, name })}
-          onAddScan={() => go({ name: 'camera' })}
+          onAddScan={startScan}
           onAddFiles={importFiles}
           onViewPage={(i) => go({ name: 'page', index: i })}
           onMovePage={movePage}
