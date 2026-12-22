@@ -15,7 +15,13 @@ export interface PageEdit {
   brightness: number; // -100..100
   contrast: number; // -100..100
   rotation: Rotation;
+  /** Straighten bent pages (on unless false). */
+  curve?: boolean;
+  /** Paint over fingertips at the page's edge (on unless false). */
+  fingers?: boolean;
 }
+
+export type Extras = Pick<PageEdit, 'curve' | 'fingers'>;
 
 export interface Page {
   id: string;
@@ -31,6 +37,22 @@ export interface Page {
   outputWidth: number;
   outputHeight: number;
   thumb: Blob;
+  /** Words read from the page and where they sit, for searchable PDFs. */
+  words?: PageText;
+}
+
+/** A word and its box, as fractions (0..1) of the finished page. */
+export interface Word {
+  t: string;
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+export interface PageText {
+  langs: string;
+  lines: Word[][];
 }
 
 export interface ScanDoc {
@@ -48,6 +70,8 @@ export interface DocSummary {
   createdAt: number;
   updatedAt: number;
   pageCount: number;
+  /** Space the document takes on this device. Missing on ones saved by older versions. */
+  bytes?: number;
   thumb: Blob | null;
 }
 
@@ -55,7 +79,7 @@ export type WorkerRequest =
   | { type: 'init' }
   | { type: 'detect'; image: ImageData }
   | { type: 'refine'; image: ImageData; corners: Corners }
-  | { type: 'warp'; image: ImageData; corners: Corners; maxSize: number; lens?: number }
+  | { type: 'warp'; image: ImageData; corners: Corners; maxSize: number; lens?: number; extras?: Extras }
   | {
       type: 'filter';
       image: ImageData;
@@ -72,6 +96,7 @@ export type WorkerRequest =
       corners: Corners;
       maxSize: number;
       lens?: number;
+      extras?: Extras;
       filter: FilterMode;
       brightness: number;
       contrast: number;

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { IconBack, IconRotate } from '../components/Icons';
+import { IconBack, IconCheck, IconRotate } from '../components/Icons';
 import { PREVIEW_SIZE } from '../config';
 import { filterPage, warpPage, type FilterOptions } from '../lib/cvClient';
 import { blobToImageData, scaleCorners } from '../lib/image';
@@ -27,6 +27,9 @@ export default function AdjustScreen({ draft, onBack, onDone, doneLabel, onEditC
   const keyRef = useRef<string>('');
   const [edit, setEdit] = useState<PageEdit>(draft.edit);
   const [ready, setReady] = useState(false);
+  // Goes up each time the page is flattened again.
+  const [version, setVersion] = useState(0);
+  const [flattening, setFlattening] = useState(true);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -35,28 +38,35 @@ export default function AdjustScreen({ draft, onBack, onDone, doneLabel, onEditC
   const busyRef = useRef(false);
   const queuedRef = useRef<FilterOptions | null>(null);
 
-  // Flatten the page once, straight from the full photo so the preview is as
+  // Flatten the page (again if one of the page fixes is switched), straight from the full photo so the preview is as
   // sharp as the saved page, at a size that keeps the sliders quick. Filters
   // then run on that copy.
   useEffect(() => {
     let cancelled = false;
+    setFlattening(true);
     (async () => {
       try {
         const full = await blobToImageData(draft.source);
         const s = full.width / draft.width;
-        const flat = await warpPage(full, scaleCorners(draft.edit.corners, s), PREVIEW_SIZE, draft.lens);
+        const flat = await warpPage(full, scaleCorners(draft.edit.corners, s), PREVIEW_SIZE, draft.lens, {
+          curve: edit.curve,
+          fingers: edit.fingers,
+        });
         if (cancelled) return;
         flatRef.current = flat;
         keyRef.current = `${Date.now()}-${Math.random()}`;
         setReady(true);
+        setVersion((v) => v + 1);
       } catch (e) {
         if (!cancelled) setError(e instanceof Error ? e.message : 'Could not prepare the preview');
+      } finally {
+        if (!cancelled) setFlattening(false);
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [draft]);
+  }, [draft, edit.curve, edit.fingers]);
 
   async function render(o: FilterOptions) {
     const flat = flatRef.current;
@@ -93,7 +103,7 @@ export default function AdjustScreen({ draft, onBack, onDone, doneLabel, onEditC
     if (!ready) return;
     render({ filter: edit.filter, brightness: edit.brightness, contrast: edit.contrast, rotation: edit.rotation });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ready, edit.filter, edit.brightness, edit.contrast, edit.rotation]);
+  }, [ready, version, edit.filter, edit.brightness, edit.contrast, edit.rotation]);
 
   useEffect(() => onEditChange?.(edit), [edit, onEditChange]);
 
@@ -107,7 +117,7 @@ export default function AdjustScreen({ draft, onBack, onDone, doneLabel, onEditC
           <IconBack />
         </button>
         <h1>Adjust</h1>
-        {working && <div className="spinner light" style={{ width: 22, height: 22, borderWidth: 3 }} aria-label="Updating preview" />}
+        {(working || (ready && flattening)) && <div className="spinner light" style={{ width: 22, height: 22, borderWidth: 3 }} aria-label="Updating preview" />}
       </div>
 
       <div className="editor-stage">
@@ -181,6 +191,23 @@ export default function AdjustScreen({ draft, onBack, onDone, doneLabel, onEditC
         <button className="tool" onClick={() => set({ brightness: 0, contrast: 0 })}>
           <span style={{ fontSize: 20, lineHeight: '24px' }}>↺</span>
           Reset sliders
+        </button>
+      </div>
+
+      <div className="fixes">
+        <button
+          className={`fix-pill${edit.curve !== false ? ' on' : ''}`}
+          aria-pressed={edit.curve !== false}
+          onClick={() => set({ curve: edit.curve === false })}
+        >
+          <IconCheck /> Flatten curved page
+        </button>
+        <button
+          className={`fix-pill${edit.fingers !== false ? ' on' : ''}`}
+          aria-pressed={edit.fingers !== false}
+          onClick={() => set({ fingers: edit.fingers === false })}
+        >
+          <IconCheck /> Remove fingers
         </button>
       </div>
 

@@ -3,13 +3,6 @@ import { MAX_SOURCE_SIZE } from '../config';
 import { readLens } from './lens';
 import type { Corners, Pt } from './types';
 
-export interface LoadedImage {
-  blob: Blob;
-  width: number;
-  height: number;
-  lens?: number;
-}
-
 function makeCanvas(w: number, h: number) {
   const c = document.createElement('canvas');
   c.width = w;
@@ -63,33 +56,45 @@ export function canvasToBlob(c: HTMLCanvasElement, type = 'image/jpeg', quality 
   );
 }
 
-/** Opens a photo, shrinks it if it's very large, and re-encodes it as JPEG. */
-export async function loadPhoto(file: Blob): Promise<LoadedImage> {
+/** Opens a photo as a canvas, shrunk if it's very large and turned the right way up. */
+export async function openPhoto(file: Blob) {
   const lens = await readLens(file);
   const img = await decode(file);
   const { w: ow, h: oh } = sizeOf(img);
   if (!ow || !oh) throw new Error('That image looks empty.');
   const { w, h } = fitWithin(ow, oh, MAX_SOURCE_SIZE);
-  const c = makeCanvas(w, h);
-  const ctx = ctx2d(c);
+  const canvas = makeCanvas(w, h);
+  const ctx = ctx2d(canvas);
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(img, 0, 0, w, h);
   if ('close' in img) img.close();
-  const blob = await canvasToBlob(c, 'image/jpeg', 0.92);
-  return { blob, width: w, height: h, lens };
+  return { canvas, width: w, height: h, lens };
 }
 
-/** Reads a blob into pixels, optionally shrunk so its longest side is at most maxSize. */
-export async function blobToImageData(blob: Blob, maxSize = Infinity): Promise<ImageData> {
-  const img = await decode(blob);
-  const { w: ow, h: oh } = sizeOf(img);
+/** The copy of a photo that gets saved. Location and phone details are left out. */
+export const encodePhoto = (c: HTMLCanvasElement) => canvasToBlob(c, 'image/jpeg', 0.92);
+
+type Picture = Blob | HTMLCanvasElement;
+
+/** A picture's pixels, optionally shrunk so its longest side is at most maxSize. */
+export async function blobToImageData(src: Picture, maxSize = Infinity): Promise<ImageData> {
+  if (src instanceof HTMLCanvasElement && Math.max(src.width, src.height) <= maxSize) {
+    return ctx2d(src).getImageData(0, 0, src.width, src.height);
+  }
+  const c = await shrunk(src, maxSize);
+  return ctx2d(c).getImageData(0, 0, c.width, c.height);
+}
+
+async function shrunk(src: Picture, maxSize: number): Promise<HTMLCanvasElement> {
+  const img = src instanceof HTMLCanvasElement ? src : await decode(src);
+  const { w: ow, h: oh } = img instanceof HTMLCanvasElement ? { w: img.width, h: img.height } : sizeOf(img);
   const { w, h } = fitWithin(ow, oh, maxSize);
   const c = makeCanvas(w, h);
   const ctx = ctx2d(c);
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(img, 0, 0, w, h);
   if ('close' in img) img.close();
-  return ctx.getImageData(0, 0, w, h);
+  return c;
 }
 
 export function imageDataToCanvas(data: ImageData): HTMLCanvasElement {
@@ -98,21 +103,16 @@ export function imageDataToCanvas(data: ImageData): HTMLCanvasElement {
   return c;
 }
 
-export function imageDataToBlob(data: ImageData, quality = 0.92): Promise<Blob> {
-  return canvasToBlob(imageDataToCanvas(data), 'image/jpeg', quality);
-}
-
 /** Re-encodes an image at a different JPEG quality (and optionally a smaller size). */
-export async function reencode(blob: Blob, quality: number, maxSize = Infinity): Promise<Blob> {
-  const data = await blobToImageData(blob, maxSize);
-  return imageDataToBlob(data, quality);
+export async function reencode(src: Picture, quality: number, maxSize = Infinity): Promise<Blob> {
+  return canvasToBlob(await shrunk(src, maxSize), 'image/jpeg', quality);
 }
 
 // Big enough to look sharp in the page grid on high-density phone screens.
 export const THUMB_SIZE = 720;
 
-export async function makeThumb(blob: Blob, size = THUMB_SIZE): Promise<Blob> {
-  return reencode(blob, 0.86, size);
+export async function makeThumb(src: Picture, size = THUMB_SIZE): Promise<Blob> {
+  return reencode(src, 0.86, size);
 }
 
 /** Longest side of an image, in pixels (0 if it can't be read). */

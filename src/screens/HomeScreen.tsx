@@ -3,6 +3,7 @@ import { EmptyArt, IconEdit, IconImage, IconLock, IconMore, IconScan, IconShield
 import { ConfirmSheet, RenameSheet, Sheet } from '../components/Sheet';
 import { Thumb } from '../components/Thumb';
 import { APP_NAME } from '../config';
+import { formatBytes } from '../lib/format';
 import type { DocSummary } from '../lib/types';
 
 interface Props {
@@ -97,6 +98,7 @@ export default function HomeScreen({ docs, error, onScan, onBatchScan, onImport,
                       <div className="doc-name">{d.name}</div>
                       <div className="doc-sub">
                         {when(d.updatedAt)} · {d.pageCount} page{d.pageCount === 1 ? '' : 's'}
+                        {d.bytes !== undefined && ` · ${formatBytes(d.bytes)}`}
                       </div>
                     </span>
                   </button>
@@ -106,6 +108,9 @@ export default function HomeScreen({ docs, error, onScan, onBatchScan, onImport,
                 </li>
               ))}
             </ul>
+            {docs.every((d) => d.bytes !== undefined) && (
+              <p className="space-used">Your scans use {formatBytes(docs.reduce((s, d) => s + (d.bytes ?? 0), 0))} on this device.</p>
+            )}
           </>
         )}
 

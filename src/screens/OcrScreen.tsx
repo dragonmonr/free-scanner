@@ -1,27 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
 import { IconBack, IconCopy, IconDownload } from '../components/Icons';
 import { downloadBlob, safeFileName } from '../lib/exporter';
-import { OCR_LANGS, recognizePages, type OcrLang, type OcrProgress } from '../lib/ocr';
-import type { ScanDoc } from '../lib/types';
+import { OCR_LANGS, recognizePages, savedLangs, type OcrLang, type OcrProgress } from '../lib/ocr';
+import type { PageText, ScanDoc } from '../lib/types';
 
 interface Props {
   doc: ScanDoc;
   onBack: () => void;
-  onTextChange: (text: string) => void;
+  onTextChange: (text: string, words?: PageText[]) => void;
   say: (text: string, error?: boolean) => void;
 }
 
 const LANG_KEY = 'ocr-langs';
-
-function savedLangs(): OcrLang[] {
-  try {
-    const v = JSON.parse(localStorage.getItem(LANG_KEY) || '[]');
-    const ok = Array.isArray(v) ? v.filter((x) => OCR_LANGS.some((l) => l.id === x)) : [];
-    return ok.length ? ok : ['eng'];
-  } catch {
-    return ['eng'];
-  }
-}
 
 export default function OcrScreen({ doc, onBack, onTextChange, say }: Props) {
   const [langs, setLangs] = useState<OcrLang[]>(savedLangs);
@@ -56,9 +46,9 @@ export default function OcrScreen({ doc, onBack, onTextChange, say }: Props) {
         (p) => id === runId.current && setProgress(p),
       );
       if (id !== runId.current) return;
-      setText(result);
-      onTextChange(result);
-      if (!result.trim()) say('No text was found. Try the Black & White filter or a sharper photo.', true);
+      setText(result.text);
+      onTextChange(result.text, result.words);
+      if (!result.text.trim()) say('No text was found. Try the Black & White filter or a sharper photo.', true);
     } catch (e) {
       if (id !== runId.current) return;
       setError(

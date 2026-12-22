@@ -12,6 +12,8 @@ import {
 } from '../components/Icons';
 import { ConfirmSheet, RenameSheet, Sheet } from '../components/Sheet';
 import { Thumb } from '../components/Thumb';
+import { docBytes } from '../lib/db';
+import { formatBytes } from '../lib/format';
 import type { ScanDoc } from '../lib/types';
 
 interface Props {
@@ -26,10 +28,12 @@ interface Props {
   onDeletePage: (index: number) => void;
   onOcr: () => void;
   onExport: () => void;
+  onCompact: () => void;
 }
 
 export default function DocumentScreen(p: Props) {
   const { doc } = p;
+  const [compacting, setCompacting] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [adding, setAdding] = useState(false);
   const [deleting, setDeleting] = useState<number | null>(null);
@@ -155,6 +159,15 @@ export default function DocumentScreen(p: Props) {
         </button>
       </div>
 
+      <div className="doc-space">
+        <span>
+          {n} page{n === 1 ? '' : 's'} · {formatBytes(docBytes(doc))} on this device
+        </span>
+        <button className="link-btn" onClick={() => setCompacting(true)}>
+          Free up space
+        </button>
+      </div>
+
       <div className={`page-grid${drag ? ' dragging' : ''}`} ref={gridRef}>
         {order.map((pi, i) => {
           const page = doc.pages[pi];
@@ -273,6 +286,19 @@ export default function DocumentScreen(p: Props) {
             <IconImage /> Choose photos
           </button>
         </Sheet>
+      )}
+
+      {compacting && (
+        <ConfirmSheet
+          title="Free up space?"
+          message="This compresses the pages and the original photos kept with them. Pages still look good and can still be edited, but the full-size originals are replaced and can't be brought back."
+          confirmLabel="Compress"
+          onClose={() => setCompacting(false)}
+          onConfirm={() => {
+            setCompacting(false);
+            p.onCompact();
+          }}
+        />
       )}
 
       {renaming && (

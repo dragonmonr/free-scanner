@@ -1,7 +1,8 @@
 // Text recognition with Tesseract.js. The engine and language files are served
 // by this app (see scripts/copy-assets.mjs), and recognition runs in a worker
 // on the device. Images are never uploaded.
-import { createWorker, OEM, type Worker } from 'tesseract.js';
+import { createWorker, OEM, type Block, type Worker } from 'tesseract.js';
+import type { PageText } from './types';
 
 export type OcrLang = 'eng' | 'msa' | 'chi_sim';
 
@@ -61,6 +62,31 @@ export function tidy(text: string): string {
     .trim();
 }
 
+// Keeps each word with its position, for the text layer of searchable PDFs.
+function placeWords(blocks: Block[] | null, w: number, h: number): PageText['lines'] {
+  const r = (v: number) => Math.round(v * 1e5) / 1e5;
+  return (blocks ?? [])
+    .flatMap((b) => b.paragraphs)
+    .flatMap((p) => p.lines)
+    .map((l) =>
+      l.words
+        .filter((x) => x.text.trim() && !/^[|¦]+$/.test(x.text) && x.confidence > 20)
+        .map((x) => ({ t: x.text, x0: r(x.bbox.x0 / w), y0: r(x.bbox.y0 / h), x1: r(x.bbox.x1 / w), y1: r(x.bbox.y1 / h) })),
+    )
+    .filter((l) => l.length);
+}
+
+/** Languages the person picked last time. */
+export function savedLangs(): OcrLang[] {
+  try {
+    const v = JSON.parse(localStorage.getItem('ocr-langs') || '[]');
+    const ok = Array.isArray(v) ? v.filter((x) => OCR_LANGS.some((l) => l.id === x)) : [];
+    return ok.length ? ok : ['eng'];
+  } catch {
+    return ['eng'];
+  }
+}
+
 function friendly(status: string): string {
   if (status.includes('loading tesseract core')) return 'Loading the text reader…';
   if (status.includes('language') || status.includes('traineddata')) return 'Loading language data…';
@@ -73,7 +99,7 @@ export async function recognizePages(
   images: Blob[],
   langs: OcrLang[],
   onProgress: (p: OcrProgress) => void,
-): Promise<string> {
+): Promise<{ text: string; words: PageText[] }> {
   if (!langs.length) throw new Error('Pick at least one language');
   let page = 0;
   const pages = images.length;
@@ -86,11 +112,16 @@ export async function recognizePages(
   onProgress({ page: 1, pages, overall: 0, label: 'Loading the text reader…' });
   onStatus = report;
   const parts: string[] = [];
+  const words: PageText[] = [];
   try {
     const w = await getWorker(langs);
     for (page = 0; page < pages; page++) {
-      const { data } = await w.recognize(images[page]);
+      const size = await createImageBitmap(images[page]);
+      const { width, height } = size;
+      size.close();
+      const { data } = await w.recognize(images[page], {}, { text: true, blocks: true });
       parts.push(tidy(data.text));
+      words.push({ langs: langs.join('+'), lines: placeWords(data.blocks, width, height) });
     }
   } catch (e) {
     // A failed load can leave the engine half started; begin fresh next time.
@@ -100,8 +131,8 @@ export async function recognizePages(
     onStatus = null;
   }
   onProgress({ page: pages, pages, overall: 1, label: 'Done' });
-  if (pages === 1) return parts[0];
-  return parts.map((t, i) => `— Page ${i + 1} —\n${t}`).join('\n\n');
+  const text = pages === 1 ? parts[0] : parts.map((t, i) => `— Page ${i + 1} —\n${t}`).join('\n\n');
+  return { text, words };
 }
 
 /** Frees the OCR engine's memory. */

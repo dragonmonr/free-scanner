@@ -5,6 +5,8 @@ import {
   askForPersistentStorage,
   deleteDoc,
   deleteEverything,
+  docBytes,
+  fillMissingSizes,
   isLockEnabled,
   isUnlocked,
   listDocs,
@@ -14,11 +16,12 @@ import {
   saveDoc,
 } from './lib/db';
 import { longestSide, makeThumb, THUMB_SIZE, uid } from './lib/image';
+import { formatBytes } from './lib/format';
 import { openSystemCamera, scanWithSystemCamera } from './lib/systemCamera';
 import { hiddenByPicker, PICKER_GRACE_SECONDS } from './lib/pickerGrace';
 import { setSafeToUpdate } from './lib/updates';
-import { draftFromFile, draftFromPage, renderDraft, type Draft } from './lib/pages';
-import type { DocSummary, Page, ScanDoc } from './lib/types';
+import { compactPage, draftFromFile, draftFromPage, pageFromFile, renderDraft, type Draft } from './lib/pages';
+import type { DocSummary, Page, PageText, ScanDoc } from './lib/types';
 import AdjustScreen from './screens/AdjustScreen';
 import CameraScreen from './screens/CameraScreen';
 import BatchScreen from './screens/BatchScreen';
@@ -73,10 +76,20 @@ export default function App() {
   const [lockOn, setLockOn] = useState<boolean | null>(null);
   const [locked, setLocked] = useState(false);
 
+  const sizing = useRef(false);
   const refreshLibrary = useCallback(async () => {
     try {
-      setDocs(await listDocs());
+      const found = await listDocs();
+      setDocs(found);
       setLibError(null);
+      // Documents from older versions have no size yet. Work it out quietly.
+      if (found.some((d) => d.bytes === undefined) && !sizing.current) {
+        sizing.current = true;
+        fillMissingSizes(found)
+          .then(async (any) => any && !lockedRef.current && setDocs(await listDocs()))
+          .catch(() => undefined)
+          .finally(() => (sizing.current = false));
+      }
     } catch (e) {
       setDocs([]);
       setLibError(errorText(e, "Couldn't open your saved documents."));
@@ -300,7 +313,7 @@ export default function App() {
     setBatch((b) => ({ ...b, pending: b.pending + 1 }));
     batchChain.current = batchChain.current.then(async () => {
       try {
-        const page = await renderDraft(await draftFromFile(file));
+        const page = await pageFromFile(file);
         const mine = batchDocRef.current!;
         const cur = docRef.current && docRef.current.id === mine.id ? docRef.current : mine;
         const next = { ...cur, pages: [...cur.pages, page] };
@@ -355,7 +368,7 @@ export default function App() {
     for (let i = 0; i < files.length; i++) {
       setBusy(`Scanning photo ${i + 1} of ${files.length}…`);
       try {
-        pages.push(await renderDraft(await draftFromFile(files[i])));
+        pages.push(await pageFromFile(files[i]));
       } catch {
         failed++;
       }
@@ -462,12 +475,45 @@ export default function App() {
   }
 
   const onTextChange = useCallback(
-    (text: string) => {
+    (text: string, words?: PageText[]) => {
       const d = docRef.current;
-      if (d && d.text !== text) commit({ ...d, text });
+      if (!d) return;
+      const pages = words?.length === d.pages.length ? d.pages.map((p, i) => ({ ...p, words: words[i] })) : d.pages;
+      if (words || d.text !== text) commit({ ...d, text, pages });
     },
     [commit],
   );
+
+  // Words read while exporting, kept so the next export is quick.
+  const onWords = useCallback(
+    (words: Map<string, PageText>) => {
+      const d = docRef.current;
+      if (d) commit({ ...d, pages: d.pages.map((p) => (words.has(p.id) ? { ...p, words: words.get(p.id) } : p)) });
+    },
+    [commit],
+  );
+
+  async function compactDoc() {
+    const d = docRef.current;
+    if (!d) return;
+    const before = docBytes(d);
+    try {
+      const pages: Page[] = [];
+      for (let i = 0; i < d.pages.length; i++) {
+        setBusy(`Compressing page ${i + 1} of ${d.pages.length}…`);
+        pages.push(await compactPage(d.pages[i]));
+      }
+      if (docRef.current?.id !== d.id) return; // locked meanwhile
+      const saved = before - docBytes({ ...d, pages });
+      if (saved <= 0) return say('This document is already as small as it gets.');
+      await commit({ ...d, pages });
+      say(`Freed ${formatBytes(saved)}. The document now uses ${formatBytes(before - saved)}.`);
+    } catch (e) {
+      say(errorText(e, "Couldn't compress that document."), true);
+    } finally {
+      setBusy(null);
+    }
+  }
 
   // A new version is switched in only on the home screen, with nothing in progress.
   useEffect(() => {
@@ -570,6 +616,7 @@ export default function App() {
           onDeletePage={deletePage}
           onOcr={() => go({ name: 'ocr' })}
           onExport={() => setExporting(true)}
+          onCompact={compactDoc}
         />
       )}
 
@@ -590,7 +637,7 @@ export default function App() {
 
       {view.name === 'ocr' && doc && <OcrScreen doc={doc} onBack={back} onTextChange={onTextChange} say={say} />}
 
-      {exporting && doc && <ExportSheet doc={doc} onClose={() => setExporting(false)} say={say} />}
+      {exporting && doc && <ExportSheet doc={doc} onClose={() => setExporting(false)} onWords={onWords} say={say} />}
 
       {view.name === 'security' && (
         <SecurityScreen

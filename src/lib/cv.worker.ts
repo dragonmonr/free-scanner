@@ -9,6 +9,7 @@ type Pt = import('./types').Pt;
 type Corners = import('./types').Corners;
 type FilterMode = import('./types').FilterMode;
 type WorkerRequest = import('./types').WorkerRequest;
+type Extras = import('./types').Extras;
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const scope = self as unknown as DedicatedWorkerGlobalScope & { cv: any };
@@ -62,6 +63,13 @@ class Pool {
     }
     this.items = [];
   }
+}
+
+// A real copy. (OpenCV.js's own clone() can hand back the same pixels.)
+function copyOf(cv: CV, m: any) {
+  const out = new cv.Mat();
+  m.copyTo(out);
+  return out;
 }
 
 const dist = (a: Pt, b: Pt) => Math.hypot(a.x - b.x, a.y - b.y);
@@ -254,6 +262,21 @@ function detect(cv: CV, img: ImageData): Corners | null {
     cv.dilate(edges, edges, k3, new cv.Point(-1, -1), 2);
     collectQuads(cv, edges, area, cv.RETR_LIST, found, 2.5);
 
+    // The same per colour: a dark green letterhead on brown wood has a clear
+    // outline in colour but hardly any in greyscale.
+    const planes = pool.add(new cv.MatVector());
+    cv.split(src, planes);
+    const all = pool.add(new cv.Mat(gray.rows, gray.cols, cv.CV_8UC1, new cv.Scalar(0)));
+    for (let i = 0; i < 3; i++) {
+      const pl = pool.add(planes.get(i));
+      cv.GaussianBlur(pl, pl, new cv.Size(5, 5), 0);
+      const e = pool.add(new cv.Mat());
+      cv.Canny(pl, e, 24, 70);
+      cv.bitwise_or(all, e, all);
+    }
+    cv.dilate(all, all, k3, new cv.Point(-1, -1), 2);
+    collectQuads(cv, all, area, cv.RETR_LIST, found, 2.5);
+
     // 2. Brightness: paper is usually lighter than the table it's on.
     const bright = pool.add(new cv.Mat());
     cv.threshold(blur, bright, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
@@ -291,10 +314,85 @@ function detect(cv: CV, img: ImageData): Corners | null {
         best = f;
       }
     }
-    return best && bestScore > 0.08 ? best.quad : null;
+    if (!best || bestScore <= 0.08) return null;
+    return includeHeader(rgb, best.quad);
   } finally {
     pool.free();
   }
+}
+
+// A page with a dark band across the top (or bottom) can look as if it starts
+// below the band. So follow the two neighbouring sides past where the page
+// seems to end. If both clearly carry on (a different colour inside than
+// outside), the page does too, up to where they stop.
+function includeHeader(rgb: any, q: Corners): Corners {
+  const w: number = rgb.cols;
+  const h: number = rgb.rows;
+  const d: Uint8Array = rgb.data;
+  const long = Math.max(w, h);
+  const patch = (x: number, y: number) => {
+    const s = [0, 0, 0];
+    let k = 0;
+    for (let yy = Math.round(y) - 1; yy <= y + 1.5; yy++) {
+      for (let xx = Math.round(x) - 1; xx <= x + 1.5; xx++) {
+        if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+        for (let c = 0; c < 3; c++) s[c] += d[(yy * w + xx) * 3 + c];
+        k++;
+      }
+    }
+    return k ? s.map((v) => v / k) : null;
+  };
+  const differ = (a: Pt, b: Pt) => {
+    const c1 = patch(a.x, a.y);
+    const c2 = patch(b.x, b.y);
+    if (!c1 || !c2) return false;
+    const l1 = c1[0] + c1[1] + c1[2] + 30;
+    const l2 = c2[0] + c2[1] + c2[2] + 30;
+    return Math.max(...c1.map((v, i) => Math.abs(v / l1 - c2[i] / l2))) > 0.07 || Math.abs(l1 - l2) > 75;
+  };
+  const out = q.map((p) => ({ ...p })) as Corners;
+  for (let i = 0; i < 4; i++) {
+    // Side from corner a to corner b; its neighbours run on from d->a and c->b.
+    const a = q[i];
+    const b = q[(i + 1) % 4];
+    const c = q[(i + 2) % 4];
+    const e = q[(i + 3) % 4];
+    const la = dist(e, a) || 1;
+    const lb = dist(c, b) || 1;
+    const ab = dist(a, b) || 1;
+    const across = { x: (b.x - a.x) / ab, y: (b.y - a.y) / ab };
+    const gap = long * 0.014;
+    const at = (t: number) => [
+      { x: a.x + ((a.x - e.x) / la) * t * la, y: a.y + ((a.y - e.y) / la) * t * la },
+      { x: b.x + ((b.x - c.x) / lb) * t * lb, y: b.y + ((b.y - c.y) / lb) * t * lb },
+    ];
+    let reach = 0;
+    let misses = 0;
+    const step = 2 / Math.max(la, lb);
+    for (let t = step * 2; t < 0.3 && misses < 3; t += step) {
+      const [l, r] = at(t);
+      const go = (p: Pt, k: number) => ({ x: p.x + across.x * k, y: p.y + across.y * k });
+      if (differ(go(l, gap), go(l, -gap)) && differ(go(r, -gap), go(r, gap))) {
+        reach = t;
+        misses = 0;
+      } else misses++;
+    }
+    if (reach < 0.025) continue;
+    // And there has to be an actual end: page colour before it, table after.
+    let ends = 0;
+    const [l1, r1] = at(reach - (gap * 0.8) / la);
+    const [l2, r2] = at(reach + (gap * 1.2) / la);
+    for (let k = 1; k < 12; k++) {
+      const f = k / 12;
+      const mix = (u: Pt, v: Pt) => ({ x: u.x + (v.x - u.x) * f, y: u.y + (v.y - u.y) * f });
+      if (differ(mix(l1, r1), mix(l2, r2))) ends++;
+    }
+    if (ends < 8) continue;
+    const [na, nb] = at(reach);
+    out[i] = na;
+    out[(i + 1) % 4] = nb;
+  }
+  return isConvexQuad(out) ? out : q;
 }
 
 // ---------- Corner refinement ----------
@@ -516,44 +614,733 @@ function outputSize(c: Corners, maxSize: number, minSize: number, imgW: number, 
   return { w, h };
 }
 
-function warp(cv: CV, pool: Pool, src: any, c: Corners, maxSize: number, minSize: number, lens?: number) {
+function warp(
+  cv: CV,
+  pool: Pool,
+  src: any,
+  c: Corners,
+  maxSize: number,
+  minSize: number,
+  lens?: number,
+  extras: Extras = {},
+) {
   const { w, h } = outputSize(c, maxSize, minSize, src.cols, src.rows, lens);
   const from = pool.add(
     cv.matFromArray(4, 1, cv.CV_32FC2, [c[0].x, c[0].y, c[1].x, c[1].y, c[2].x, c[2].y, c[3].x, c[3].y]),
   );
   // Trim a hair off each side so a sliver of table never shows at the edges.
   const m = Math.max(w, h) * 0.002;
-  const to = pool.add(cv.matFromArray(4, 1, cv.CV_32FC2, [-m, -m, w + m, -m, w + m, h + m, -m, h + m]));
-  const M = pool.add(cv.getPerspectiveTransform(from, to));
-  const out = pool.add(new cv.Mat());
-  cv.warpPerspective(src, out, M, new cv.Size(w, h), cv.INTER_CUBIC, cv.BORDER_REPLICATE, new cv.Scalar());
+  const square = (k: number) =>
+    pool.add(cv.matFromArray(4, 1, cv.CV_32FC2, [-m, -m, w + m, -m, w + m, h + m, -m, h + m].map((v) => v * k)));
+  const flatten = (k: number, how: number) => {
+    const M = pool.add(cv.getPerspectiveTransform(from, square(k)));
+    const out = pool.add(new cv.Mat());
+    const size = new cv.Size(Math.round(w * k), Math.round(h * k));
+    cv.warpPerspective(src, out, M, size, how, cv.BORDER_REPLICATE, new cv.Scalar());
+    return out;
+  };
+
+  let out: any = null;
+  if (extras.curve !== false) {
+    const bend = findBend(cv, pool, flatten(Math.min(1, 1200 / Math.max(w, h)), cv.INTER_AREA));
+    if (bend) {
+      // Look every output pixel up along the bent text lines, directly in the photo.
+      const inv = pool.add(cv.getPerspectiveTransform(square(1), from));
+      const t: Float64Array = inv.data64F;
+      const mx = pool.add(new cv.Mat(h, w, cv.CV_32FC1));
+      const my = pool.add(new cv.Mat(h, w, cv.CV_32FC1));
+      const dx: Float32Array = mx.data32F;
+      const dy: Float32Array = my.data32F;
+      const top = new Float32Array(w);
+      const slope = new Float32Array(w);
+      for (let x = 0; x < w; x++) {
+        top[x] = bend(x / w, 0) * h;
+        slope[x] = bend(x / w, 1) * h - top[x];
+      }
+      for (let y = 0, i = 0; y < h; y++) {
+        for (let x = 0; x < w; x++, i++) {
+          const yy = y + top[x] + (slope[x] * y) / h;
+          const z = t[6] * x + t[7] * yy + t[8];
+          dx[i] = (t[0] * x + t[1] * yy + t[2]) / z;
+          dy[i] = (t[3] * x + t[4] * yy + t[5]) / z;
+        }
+      }
+      out = pool.add(new cv.Mat());
+      cv.remap(src, out, mx, my, cv.INTER_CUBIC, cv.BORDER_REPLICATE, new cv.Scalar());
+    }
+  }
+  if (!out) out = flatten(1, cv.INTER_CUBIC);
+  if (extras.fingers !== false) {
+    const inv = pool.add(cv.getPerspectiveTransform(square(1), from));
+    const t: Float64Array = inv.data64F.slice();
+    const px: Uint8Array = src.data;
+    // Colour of the photo at a spot given as fractions of the page; past 0..1 is off the page.
+    removeStrays(cv, pool, out, (fx, fy) => {
+      const z = t[6] * fx * w + t[7] * fy * h + t[8];
+      const x = Math.round((t[0] * fx * w + t[1] * fy * h + t[2]) / z);
+      const y = Math.round((t[3] * fx * w + t[4] * fy * h + t[5]) / z);
+      const r = Math.max(2, Math.round(src.cols / 500));
+      if (x < r || y < r || x >= src.cols - r || y >= src.rows - r) return null;
+      const sum = [0, 0, 0];
+      let k = 0;
+      for (let yy = y - r; yy <= y + r; yy++) {
+        for (let xx = x - r; xx <= x + r; xx++, k++) {
+          for (let c = 0; c < 3; c++) sum[c] += px[(yy * src.cols + xx) * 4 + c];
+        }
+      }
+      return sum.map((v) => v / k);
+    });
+  }
   return out;
 }
 
-// Estimates the paper colour under the text (including shadows) and divides
-// it out, so the paper becomes evenly white while the ink stays dark.
-function flattenChannel(cv: CV, pool: Pool, ch: any) {
-  const scale = Math.min(1, 600 / Math.max(ch.cols, ch.rows));
+// ---------- Curved pages ----------
+// Lines of print are straight on paper, so if they all bend the same way in
+// the picture, it's the page that is bent (an open book, a curled receipt).
+// This traces the lines, fits one smooth bend to all of them and returns how
+// far to look up or down to undo it. Returns null when the page is flat, or
+// when the lines don't agree well enough to be sure.
+type Bend = (x: number, y: number) => number;
+const SHAPES = 6;
+
+function findBend(cv: CV, pool: Pool, rgba: any): Bend | null {
+  const w: number = rgba.cols;
+  const h: number = rgba.rows;
+  if (w < 200 || h < 200) return null;
+  const gray = pool.add(new cv.Mat());
+  cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
+  cv.GaussianBlur(gray, gray, new cv.Size(0, 0), 1);
+  const ink = pool.add(new cv.Mat());
+  const block = Math.max(15, Math.round(Math.max(w, h) / 40) | 1);
+  cv.adaptiveThreshold(gray, ink, 255, cv.ADAPTIVE_THRESH_MEAN_C, cv.THRESH_BINARY_INV, block, 14);
+  // Join letters into lines.
+  const joined = pool.add(new cv.Mat());
+  const k = pool.add(cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(Math.round(w * 0.028) | 1, 1)));
+  cv.morphologyEx(ink, joined, cv.MORPH_CLOSE, k);
+  const { count, label, boxes } = components(joined.data, w, h);
+  const step = Math.max(6, Math.round(w / 90));
+  const lines: { xs: number[]; ys: number[]; c: number }[] = [];
+  const inkD: Uint8Array = ink.data;
+  for (let n = 1; n <= count; n++) {
+    const b = boxes[n];
+    if (b.x1 - b.x0 < w * 0.22 || b.y1 - b.y0 > h * 0.12) continue;
+    if (b.x0 <= 1 && b.x1 >= w - 2) continue; // page edge, not print
+    const xs: number[] = [];
+    const ys: number[] = [];
+    let tall = 0;
+    for (let x = b.x0; x + step <= b.x1 + 1; x += step) {
+      let sum = 0;
+      let num = 0;
+      let lo = h;
+      let hi = 0;
+      for (let y = b.y0; y <= b.y1; y++) {
+        for (let q = x; q < x + step; q++) {
+          const i = y * w + q;
+          if (label[i] !== n || !inkD[i]) continue;
+          sum += y;
+          num++;
+          if (y < lo) lo = y;
+          if (y > hi) hi = y;
+        }
+      }
+      if (num < 3) continue;
+      if (hi - lo > h * 0.035) tall++;
+      xs.push((x + step / 2) / w);
+      ys.push(sum / num / h);
+    }
+    if (xs.length < 10 || tall > xs.length * 0.2) continue;
+    lines.push({ xs, ys, c: ys.reduce((s, v) => s + v, 0) / ys.length });
+  }
+  if (lines.length < 5) return null;
+  const cs = lines.map((l) => l.c);
+  if (Math.max(...cs) - Math.min(...cs) < 0.25) return null;
+
+  // y = c + sum of (p + q * c) * shape(x), the same p and q for every line.
+  const basis = (x: number) => {
+    const u = 2 * x - 1;
+    const f = [1, u]; // Legendre polynomials
+    for (let k = 1; k < SHAPES; k++) f.push(((2 * k + 1) * u * f[k] - k * f[k - 1]) / (k + 1));
+    return f.slice(1);
+  };
+  let use = lines;
+  let coef: number[] | null = null;
+  const features = (x: number, c: number) => {
+    const f = basis(x);
+    return [...f, ...f.map((v) => v * (c - 0.5))];
+  };
+  const leftover = (l: (typeof lines)[0], a: number[]) => {
+    const r = l.xs.map((x, i) => l.ys[i] - features(x, l.c).reduce((s, v, j) => s + v * a[j], 0));
+    const m = r.reduce((s, v) => s + v, 0) / r.length;
+    return Math.sqrt(r.reduce((s, v) => s + (v - m) ** 2, 0) / r.length);
+  };
+  for (let round = 0; round < 4; round++) {
+    const N = SHAPES * 2;
+    const A = Array.from({ length: N }, () => new Array<number>(N + 1).fill(0));
+    let total = 0;
+    for (const l of use) {
+      const F = l.xs.map((x) => features(x, l.c));
+      const mean = F[0].map((_, j) => F.reduce((s, f) => s + f[j], 0) / F.length);
+      const my = l.ys.reduce((s, v) => s + v, 0) / l.ys.length;
+      F.forEach((f, i) => {
+        const g = f.map((v, j) => v - mean[j]);
+        for (let r = 0; r < N; r++) {
+          for (let c = 0; c < N; c++) A[r][c] += g[r] * g[c];
+          A[r][N] += g[r] * (l.ys[i] - my);
+        }
+        total++;
+      });
+    }
+    for (let r = 0; r < N; r++) A[r][r] += total * 2e-6 * 4 ** (r % SHAPES);
+    coef = solve(A);
+    if (!coef) return null;
+    const errs = use.map((l) => leftover(l, coef!));
+    const mid = [...errs].sort((a, b) => a - b)[errs.length >> 1];
+    const next = use.filter((_, i) => errs[i] <= Math.max(mid * 2.2, 0.0006));
+    if (next.length === use.length || next.length < 5) break;
+    use = next;
+  }
+  if (!coef || use.length < lines.length * 0.55) return null;
+  const a = coef;
+
+  // Beyond the printed area carry on in a straight line rather than let the curve run away.
+  const ends = use.map((l) => l.xs[0]).sort((p, q) => p - q);
+  const tails = use.map((l) => l.xs[l.xs.length - 1]).sort((p, q) => q - p);
+  const x0 = ends[Math.floor(ends.length * 0.2)];
+  const x1 = tails[Math.floor(tails.length * 0.2)];
+  if (x1 - x0 < 0.4) return null;
+  const raw = (x: number, y: number) => features(x, y).reduce((s, v, j) => s + v * a[j], 0);
+  const safe = (x: number, y: number) => {
+    const e = 0.02;
+    if (x < x0) return raw(x0, y) + ((raw(x0 + e, y) - raw(x0, y)) / e) * (x - x0);
+    if (x > x1) return raw(x1, y) + ((raw(x1, y) - raw(x1 - e, y)) / e) * (x - x1);
+    return raw(x, y);
+  };
+  // The corners are already in the right place, so measure from the line between them.
+  const bend: Bend = (x, y) => safe(x, y) - (safe(0, y) * (1 - x) + safe(1, y) * x);
+
+  let most = 0;
+  for (let i = 0; i <= 20; i++) for (const y of [0.1, 0.5, 0.9]) most = Math.max(most, Math.abs(bend(i / 20, y)));
+  if (most < 0.0045 || most > 0.12) return null;
+  // Only act if it clearly makes the lines straighter.
+  let before = 0;
+  let after = 0;
+  for (const l of use) {
+    before += offLine(l.xs, l.ys);
+    after += offLine(l.xs, l.ys.map((y, i) => y - bend(l.xs[i], l.c)));
+  }
+  if (after > before * 0.5) return null;
+
+  // The corners of a bent page are only roughly right, but its top and bottom
+  // edges run parallel to the print. The outline we cropped to encloses the
+  // whole sheet, so slide each edge in until it just touches.
+  const level = (x: number, y: number) => safe(x, y) - safe(0.5, y);
+  let top = Infinity;
+  let bottom = -Infinity;
+  for (let i = 0; i <= 40; i++) {
+    top = Math.min(top, level(i / 40, 0));
+    bottom = Math.max(bottom, level(i / 40, 1));
+  }
+  return (x, y) => level(x, y) - top * (1 - y) - bottom * y;
+}
+
+// How far points stray from the best straight line through them.
+function offLine(xs: number[], ys: number[]): number {
+  const n = xs.length;
+  const mx = xs.reduce((s, v) => s + v, 0) / n;
+  const my = ys.reduce((s, v) => s + v, 0) / n;
+  let sxy = 0;
+  let sxx = 0;
+  for (let i = 0; i < n; i++) {
+    sxy += (xs[i] - mx) * (ys[i] - my);
+    sxx += (xs[i] - mx) ** 2;
+  }
+  const b = sxy / (sxx || 1);
+  return Math.sqrt(ys.reduce((s, y, i) => s + (y - my - b * (xs[i] - mx)) ** 2, 0) / n);
+}
+
+// Gaussian elimination on an N x (N+1) table.
+function solve(A: number[][]): number[] | null {
+  const n = A.length;
+  for (let i = 0; i < n; i++) {
+    let p = i;
+    for (let r = i + 1; r < n; r++) if (Math.abs(A[r][i]) > Math.abs(A[p][i])) p = r;
+    if (Math.abs(A[p][i]) < 1e-12) return null;
+    [A[i], A[p]] = [A[p], A[i]];
+    for (let r = 0; r < n; r++) {
+      if (r === i) continue;
+      const f = A[r][i] / A[i][i];
+      for (let c = i; c <= n; c++) A[r][c] -= f * A[i][c];
+    }
+  }
+  return A.map((row, i) => row[n] / row[i]);
+}
+
+interface Box {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  area: number;
+}
+
+// Labels touching groups of non-zero pixels 1, 2, 3...
+function components(d: Uint8Array, w: number, h: number) {
+  const label = new Int32Array(w * h);
+  const boxes: Box[] = [{ x0: 0, y0: 0, x1: 0, y1: 0, area: 0 }];
+  const stack = new Int32Array(w * h);
+  let count = 0;
+  for (let s = 0; s < d.length; s++) {
+    if (!d[s] || label[s]) continue;
+    count++;
+    const b: Box = { x0: w, y0: h, x1: 0, y1: 0, area: 0 };
+    let top = 0;
+    stack[top++] = s;
+    label[s] = count;
+    while (top) {
+      const i = stack[--top];
+      const x = i % w;
+      const y = (i / w) | 0;
+      b.area++;
+      if (x < b.x0) b.x0 = x;
+      if (x > b.x1) b.x1 = x;
+      if (y < b.y0) b.y0 = y;
+      if (y > b.y1) b.y1 = y;
+      for (let yy = Math.max(0, y - 1); yy <= Math.min(h - 1, y + 1); yy++) {
+        for (let xx = Math.max(0, x - 1); xx <= Math.min(w - 1, x + 1); xx++) {
+          const q = yy * w + xx;
+          if (d[q] && !label[q]) {
+            label[q] = count;
+            stack[top++] = q;
+          }
+        }
+      }
+    }
+    boxes.push(b);
+  }
+  return { count, label, boxes };
+}
+
+// ---------- What's on the page: paper, pictures, highlighter, strays ----------
+// Evening out the paper means dividing by its colour at every spot. A printed
+// photo or a solid block of colour would look like "dark paper" there and get
+// bleached. So first tell the two apart: shadows fade in and out softly, while
+// printed areas and fingers have a clear outline.
+interface PageMap {
+  w: number;
+  h: number;
+  /** Paper colour everywhere (as if pictures and fingers weren't there), 3 small channels. */
+  paper: any[];
+  /** 255 where there's a printed picture or colour block, else 0. Null if none. */
+  pictures: any | null;
+  /** 255 on highlighter marks and pale boxes. */
+  tints: any | null;
+  /** Pictures and tints together: keep their colours as they are. */
+  natural: any | null;
+  /** 255 on things lying over the page's edge: fingertips, bits of table. */
+  strays: any | null;
+}
+
+type Outside = (x: number, y: number) => number[] | null;
+
+function studyPage(cv: CV, pool: Pool, rgba: any, outside?: Outside): PageMap {
+  const scale = Math.min(1, 600 / Math.max(rgba.cols, rgba.rows));
   const small = pool.add(new cv.Mat());
-  cv.resize(ch, small, new cv.Size(0, 0), scale, scale, cv.INTER_AREA);
-  // Remove the ink (grow the paper over it), then smooth so shadows fade out
-  // gradually instead of leaving blotches.
-  const k = pool.add(cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(7, 7)));
-  cv.dilate(small, small, k, new cv.Point(-1, -1), 2);
-  cv.medianBlur(small, small, 21);
-  cv.GaussianBlur(small, small, new cv.Size(0, 0), 6);
+  cv.resize(rgba, small, new cv.Size(0, 0), scale, scale, cv.INTER_AREA);
+  const w: number = small.cols;
+  const h: number = small.rows;
+  const n = w * h;
+  const chans = pool.add(new cv.MatVector());
+  cv.split(small, chans);
+  const k7 = pool.add(cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(7, 7)));
+  const plain: any[] = [];
+  const base: any[] = [];
+  for (let i = 0; i < 3; i++) {
+    const ch = pool.add(chans.get(i));
+    plain.push(ch);
+    // Remove the ink by growing the paper over it.
+    const b = pool.add(new cv.Mat());
+    cv.dilate(ch, b, k7, new cv.Point(-1, -1), 2);
+    cv.medianBlur(b, b, 21);
+    base.push(b);
+  }
+  const B: Uint8Array[] = base.map((m) => m.data);
+
+  // Mark sharp steps in the paper-only picture. Areas joined without crossing
+  // one belong together, however much the light changes across them.
+  const calm = new Uint8Array(n);
+  for (let y = 0; y < h; y++) {
+    const up = Math.max(0, y - 2) * w;
+    const dn = Math.min(h - 1, y + 2) * w;
+    for (let x = 0; x < w; x++) {
+      const l = Math.max(0, x - 2);
+      const r = Math.min(w - 1, x + 2);
+      let step = 0;
+      for (let c = 0; c < 3; c++) {
+        const d = B[c];
+        const here = Math.max(40, d[y * w + x]);
+        step = Math.max(step, Math.abs(d[y * w + r] - d[y * w + l]) / here, Math.abs(d[dn + x] - d[up + x]) / here);
+      }
+      if (step < 0.075) {
+        calm[y * w + x] = 1;
+      }
+    }
+  }
+  const { count, label, boxes } = components(calm, w, h);
+  let main = 0;
+  for (let q = 1; q <= count; q++) if (!main || boxes[q].area > boxes[main].area) main = q;
+
+  let pictures: any = null;
+  let tints: any = null;
+  let strays: any = null;
+  if (count > 1 && boxes[main].area > n * 0.25) {
+    // The biggest area is the paper. Guess the paper's colour everywhere else
+    // from it, then see how each other area compares with that.
+    const away = pool.add(new cv.Mat(h, w, cv.CV_8UC1, new cv.Scalar(0)));
+    const ad: Uint8Array = away.data;
+    for (let i = 0; i < n; i++) if (label[i] !== main) ad[i] = 255;
+    const guess: Uint8Array[] = base.map((m) => {
+      const g = pool.add(copyOf(cv, m));
+      spreadOver(cv, pool, g, away, median(m.data));
+      return g.data;
+    });
+    const sums = Array.from({ length: count + 1 }, () => new Float64Array(7));
+    for (let y = 0, i = 0; y < h; y++) {
+      for (let x = 0; x < w; x++, i++) {
+        const t = sums[label[i]];
+        for (let c = 0; c < 3; c++) {
+          t[c] += B[c][i];
+          t[c + 3] += guess[c][i];
+        }
+        if (x < 3 || y < 3 || x >= w - 3 || y >= h - 3) t[6]++;
+      }
+    }
+    // Everything that isn't paper, in connected groups: a photo is one group
+    // however many shapes are in it.
+    const groups = components(ad, w, h);
+    const PICTURE = 1;
+    const TINT = 2; // light and even, like highlighter or a pale box
+    const STRAY = 3;
+    const kind = new Uint8Array(groups.count + 1);
+    const firstPixel = new Int32Array(count + 1).fill(-1);
+    for (let i = 0; i < n; i++) if (label[i] && firstPixel[label[i]] < 0) firstPixel[label[i]] = i;
+    for (let q = 1; q <= count; q++) {
+      const b = boxes[q];
+      if (q === main || b.area < n * 0.0008) continue;
+      const t = sums[q];
+      const [r, g, bl] = [t[0] / t[3], t[1] / t[4], t[2] / t[5]];
+      const hi = Math.max(r, g, bl);
+      const colour = hi - Math.min(r, g, bl);
+      const light = r * 0.3 + g * 0.59 + bl * 0.11;
+      if (light > 0.88 && colour < 0.07) continue; // paper too, just boxed in
+      const touches = t[6] > 0;
+      let what = hi > 0.86 && light > 0.72 ? TINT : PICTURE;
+      if (touches) {
+        if (outside && isStray(label, q, b, w, h, [r, g, bl], B, outside)) what = STRAY;
+        // Any other thin strip along the side of the page is a bit of table.
+        else if (Math.min(b.x1 - b.x0, b.y1 - b.y0) + 6 < Math.max(w, h) * 0.022) continue;
+        // A grey area with a hard edge coming in from the side is the shadow of
+        // a hand or phone. Anything coloured, or well inside the page, is print.
+        else if (colour < 0.1 && light > 0.4) continue;
+      }
+      const grp = groups.label[firstPixel[q]];
+      if (what === STRAY || !kind[grp] || (what === PICTURE && kind[grp] === TINT)) kind[grp] = what;
+    }
+    const mask = (which: number, grow: number) => {
+      const m = pool.add(new cv.Mat(h, w, cv.CV_8UC1, new cv.Scalar(0)));
+      const d: Uint8Array = m.data;
+      let any = false;
+      for (let i = 0; i < n; i++) {
+        if (kind[groups.label[i]] === which) {
+          d[i] = 255;
+          any = true;
+        }
+      }
+      if (!any) return null;
+      cv.morphologyEx(m, m, cv.MORPH_CLOSE, pool.add(cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(15, 15))));
+      fillHoles(d, w, h);
+      // Growing the paper over the ink also ate into these areas. Undo that.
+      cv.dilate(m, m, pool.add(cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(grow * 2 + 1, grow * 2 + 1))));
+      return m;
+    };
+    pictures = mask(PICTURE, 8);
+    tints = mask(TINT, 5);
+    strays = mask(STRAY, 5);
+  }
+
+  // Paper colour under those areas, carried in from around them.
+  const either = (a: any, b: any) => {
+    if (!a || !b) return a ?? b;
+    const m = pool.add(new cv.Mat());
+    cv.bitwise_or(a, b, m);
+    return m;
+  };
+  const paperWithout = (hole: any) =>
+    base.map((b) => {
+      const m = pool.add(copyOf(cv, b));
+      if (hole) spreadOver(cv, pool, m, hole, median(b.data));
+      cv.GaussianBlur(m, m, new cv.Size(0, 0), 6);
+      return m;
+    });
+  let hole = either(either(pictures, tints), strays);
+  let paper = paperWithout(hole);
+  if (pictures) {
+    // White lettering inside a dark area can break bits off it. Take in
+    // everything dark or coloured that touches a picture, then close the gaps.
+    const d: Uint8Array = pictures.data;
+    const [P0, P1, P2] = plain.map((m) => m.data as Uint8Array);
+    const [Q0, Q1, Q2] = paper.map((m) => m.data as Uint8Array);
+    const ink = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      const r = P0[i] / Q0[i];
+      const g = P1[i] / Q1[i];
+      const b = P2[i] / Q2[i];
+      if (r * 0.3 + g * 0.59 + b * 0.11 < 0.72 || Math.max(r, g, b) - Math.min(r, g, b) > 0.2) ink[i] = 1;
+    }
+    const parts = components(ink, w, h);
+    const inside = new Uint32Array(parts.count + 1);
+    for (let i = 0; i < n; i++) if (d[i]) inside[parts.label[i]]++;
+    let grew = false;
+    for (let i = 0; i < n; i++) {
+      const q = parts.label[i];
+      if (q && !d[i] && inside[q] > parts.boxes[q].area * 0.3) {
+        d[i] = 255;
+        grew = true;
+      }
+    }
+    if (grew) {
+      fillHoles(d, w, h);
+      hole = either(either(pictures, tints), strays);
+      paper = paperWithout(hole);
+    }
+  }
+
+  // Highlighter: light, clearly coloured, thicker than writing.
+  const mark = pool.add(new cv.Mat(h, w, cv.CV_8UC1, new cv.Scalar(0)));
+  const md: Uint8Array = mark.data;
+  const pd = plain.map((m) => m.data as Uint8Array);
+  const qd = paper.map((m) => m.data as Uint8Array);
+  const pic: Uint8Array | null = pictures ? pictures.data : null;
+  let marked = 0;
+  for (let i = 0; i < n; i++) {
+    if (pic?.[i]) continue;
+    const r = pd[0][i] / qd[0][i];
+    const g = pd[1][i] / qd[1][i];
+    const b = pd[2][i] / qd[2][i];
+    const hi = Math.max(r, g, b);
+    if (hi > 0.8 && hi - Math.min(r, g, b) > 0.09) {
+      md[i] = 255;
+      marked++;
+    }
+  }
+  if (marked > n * 0.0008) {
+    const k5 = pool.add(cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(5, 5)));
+    cv.morphologyEx(mark, mark, cv.MORPH_CLOSE, k7);
+    cv.morphologyEx(mark, mark, cv.MORPH_OPEN, k5);
+    cv.dilate(mark, mark, k5);
+    if (cv.countNonZero(mark)) {
+      tints = either(tints, mark);
+      hole = either(hole, mark);
+      paper = paperWithout(hole);
+    }
+  }
+  return { w, h, paper, pictures, tints, natural: either(pictures, tints), strays };
+}
+
+// Something lying over the edge of the page rather than printed on it. The
+// giveaway is that the same colour carries on past the page's edge. On top of
+// that it must be shaped like a fingertip or be a shallow sliver of table.
+function isStray(
+  label: Int32Array,
+  q: number,
+  b: Box,
+  w: number,
+  h: number,
+  tint: number[],
+  B: Uint8Array[],
+  outside: Outside,
+): boolean {
+  if (b.area > w * h * 0.08) return false;
+  const gaps = [b.x0, w - 1 - b.x1, b.y0, h - 1 - b.y1];
+  // Side it comes in from; at a corner, the one it runs along furthest.
+  const along = [0, 0, 0, 0];
+  for (let y = b.y0; y <= b.y1; y++) {
+    if (label[y * w + 2] === q) along[0]++;
+    if (label[y * w + w - 3] === q) along[1]++;
+  }
+  for (let x = b.x0; x <= b.x1; x++) {
+    if (label[2 * w + x] === q) along[2]++;
+    if (label[(h - 3) * w + x] === q) along[3]++;
+  }
+  const side = along.indexOf(Math.max(...along)); // 0 left, 1 right, 2 top, 3 bottom
+  if (!along[side] || gaps[side] > 3) return false;
+  const sideways = side < 2;
+  const depth = sideways ? b.x1 - b.x0 + 1 : b.y1 - b.y0 + 1;
+
+  // Compare the colour just inside with the photo just outside.
+  let same = 0;
+  let seen = 0;
+  const from = sideways ? b.y0 : b.x0;
+  const to = sideways ? b.y1 : b.x1;
+  for (let k = 1; k <= 5; k++) {
+    const at = Math.round(from + ((to - from) * k) / 6);
+    const x = side === 0 ? 2 : side === 1 ? w - 3 : at;
+    const y = side === 2 ? 2 : side === 3 ? h - 3 : at;
+    if (label[y * w + x] !== q) continue;
+    const inside = B.map((c) => c[y * w + x]);
+    for (const off of [0.02, 0.035]) {
+      const o = outside(
+        side === 0 ? -off : side === 1 ? 1 + off : x / w,
+        side === 2 ? -off : side === 3 ? 1 + off : y / h,
+      );
+      if (!o) continue;
+      seen++;
+      const li = inside[0] + inside[1] + inside[2] + 3;
+      const lo = o[0] + o[1] + o[2] + 3;
+      const far = Math.max(...inside.map((v, c) => Math.abs(v / li - o[c] / lo)));
+      if (far < 0.045 && lo / li > 0.5 && lo / li < 1.7) same++;
+    }
+  }
+  if (seen < 2 || same < seen * 0.6) return false;
+  const long = Math.max(w, h);
+  if (depth < long * 0.05) return true; // a sliver of table
+
+  // Fingertip: skin tones, not too wide, rounded off at the end.
+  const [r, g, bl] = tint;
+  if (!(r > g && g > bl * 0.97)) return false;
+  const tone = (r - bl) / r;
+  if (tone < 0.12 || tone > 0.85 || (g - bl) / (r - bl) > 0.8) return false;
+  const widthAt = (t: number) => {
+    const off = Math.min(depth - 1, Math.round(depth * t));
+    let c = 0;
+    if (sideways) {
+      const x = side === 0 ? b.x0 + off : b.x1 - off;
+      for (let y = b.y0; y <= b.y1; y++) if (label[y * w + x] === q) c++;
+    } else {
+      const y = side === 2 ? b.y0 + off : b.y1 - off;
+      for (let x = b.x0; x <= b.x1; x++) if (label[y * w + x] === q) c++;
+    }
+    return c;
+  };
+  const wide = Math.max(widthAt(0.15), widthAt(0.35), widthAt(0.5));
+  return wide < long * 0.17 && wide > long * 0.02 && widthAt(0.95) < wide * 0.8;
+}
+
+// Fills enclosed gaps in a mask.
+function fillHoles(d: Uint8Array, w: number, h: number) {
+  const inv = new Uint8Array(d.length);
+  for (let i = 0; i < d.length; i++) inv[i] = d[i] ? 0 : 1;
+  const { label, boxes } = components(inv, w, h);
+  for (let i = 0; i < d.length; i++) {
+    const b = boxes[label[i]];
+    if (label[i] && b.x0 > 0 && b.y0 > 0 && b.x1 < w - 1 && b.y1 < h - 1) d[i] = 255;
+  }
+}
+
+// Replaces the masked part of a channel with a smooth blend of what surrounds it.
+function spreadOver(cv: CV, pool: Pool, m: any, mask: any, fallback: number) {
+  const w: number = m.cols;
+  const h: number = m.rows;
+  const k = 5;
+  const sw = Math.max(4, Math.round(w / k));
+  const sh = Math.max(4, Math.round(h / k));
+  const sum = pool.add(new cv.Mat(sh, sw, cv.CV_32FC1, new cv.Scalar(0)));
+  const wt = pool.add(new cv.Mat(sh, sw, cv.CV_32FC1, new cv.Scalar(0)));
+  const S: Float32Array = sum.data32F;
+  const W: Float32Array = wt.data32F;
+  const d: Uint8Array = m.data;
+  const md: Uint8Array = mask.data;
+  for (let y = 0; y < h; y++) {
+    const sy = Math.min(sh - 1, Math.floor((y * sh) / h));
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      if (md[i]) continue;
+      const j = sy * sw + Math.min(sw - 1, Math.floor((x * sw) / w));
+      S[j] += d[i];
+      W[j] += 1;
+    }
+  }
+  // Near and far surroundings: near ones win wherever there are any.
+  const near = [pool.add(new cv.Mat()), pool.add(new cv.Mat())];
+  const far = [pool.add(new cv.Mat()), pool.add(new cv.Mat())];
+  cv.GaussianBlur(sum, near[0], new cv.Size(0, 0), 4);
+  cv.GaussianBlur(wt, near[1], new cv.Size(0, 0), 4);
+  cv.GaussianBlur(sum, far[0], new cv.Size(0, 0), 16);
+  cv.GaussianBlur(wt, far[1], new cv.Size(0, 0), 16);
+  const N0: Float32Array = near[0].data32F;
+  const N1: Float32Array = near[1].data32F;
+  const F0: Float32Array = far[0].data32F;
+  const F1: Float32Array = far[1].data32F;
+  const low = pool.add(new cv.Mat(sh, sw, cv.CV_32FC1));
+  const L: Float32Array = low.data32F;
+  for (let i = 0; i < L.length; i++) {
+    const f = (F0[i] + fallback * 0.02) / (F1[i] + 0.02);
+    L[i] = (N0[i] + f * 0.5) / (N1[i] + 0.5);
+  }
+  const full = pool.add(new cv.Mat());
+  cv.resize(low, full, new cv.Size(w, h), 0, 0, cv.INTER_LINEAR);
+  const fd: Float32Array = full.data32F;
+  for (let i = 0; i < d.length; i++) if (md[i]) d[i] = fd[i];
+}
+
+// Paints paper over fingertips and slivers of table at the edge of the page.
+function removeStrays(cv: CV, pool: Pool, rgba: any, outside: Outside) {
+  const map = studyPage(cv, pool, rgba, outside);
+  if (!map.strays) return;
+  const size = new cv.Size(rgba.cols, rgba.rows);
+  const soft = pool.add(new cv.Mat());
+  cv.GaussianBlur(map.strays, soft, new cv.Size(0, 0), 1.5);
+  cv.resize(soft, soft, size, 0, 0, cv.INTER_LINEAR);
+  const a: Uint8Array = soft.data;
+  const d: Uint8Array = rgba.data;
+  for (let c = 0; c < 3; c++) {
+    const big = pool.add(new cv.Mat());
+    cv.resize(map.paper[c], big, size, 0, 0, cv.INTER_LINEAR);
+    const p: Uint8Array = big.data;
+    for (let i = 0; i < a.length; i++) if (a[i]) d[i * 4 + c] += ((p[i] * 0.97 - d[i * 4 + c]) * a[i]) / 255;
+  }
+}
+
+// Divides out the paper colour (including shadows), so the paper becomes
+// evenly white while the ink stays dark.
+function flattenChannel(cv: CV, pool: Pool, ch: any, paper: any, pictures: any | null, clean = true) {
+  const size = new cv.Size(ch.cols, ch.rows);
   const bg = pool.add(new cv.Mat());
-  cv.resize(small, bg, new cv.Size(ch.cols, ch.rows), 0, 0, cv.INTER_LINEAR);
+  cv.resize(paper, bg, size, 0, 0, cv.INTER_LINEAR);
   const out = pool.add(new cv.Mat());
   cv.divide(ch, bg, out, 255, -1);
-  cleanPaper(cv, pool, out);
+  if (!clean) return out;
+  // Second pass. The first estimate leans bright in grainy photos and leaves
+  // faint patches. With the paper nearly even now, a plain average finds its
+  // exact tone, which is what lets very faint writing stand out from grain.
+  const small = pool.add(new cv.Mat());
+  cv.resize(out, small, new cv.Size(paper.cols, paper.rows), 0, 0, cv.INTER_AREA);
+  cv.medianBlur(small, small, 31);
+  const d: Uint8Array = small.data;
+  const tone = median(d);
+  const pic: Uint8Array | null = pictures ? pictures.data : null;
+  for (let i = 0; i < d.length; i++) d[i] = pic?.[i] ? tone : Math.min(255, Math.max(d[i], tone * 0.9));
+  cv.GaussianBlur(small, small, new cv.Size(0, 0), 5);
+  cv.resize(small, bg, size, 0, 0, cv.INTER_LINEAR);
+  cv.divide(out, bg, out, 248, -1);
+  cleanPaper(cv, pool, out, paper);
   return out;
+}
+
+function median(d: Uint8Array): number {
+  const hist = new Uint32Array(256);
+  for (let i = 0; i < d.length; i++) hist[d[i]]++;
+  let v = 0;
+  for (let acc = 0; v < 255; v++) {
+    acc += hist[v];
+    if (acc >= d.length / 2) break;
+  }
+  return v;
 }
 
 // Removes camera grain from blank paper. Single dark specks look like ink on
 // their own, but not next to their neighbours: wherever the surroundings
 // average out to paper, the pixel is set to pure white. Ink is left alone.
-function cleanPaper(cv: CV, pool: Pool, m: any) {
+function cleanPaper(cv: CV, pool: Pool, m: any, light: any) {
   const d: Uint8Array = m.data;
   const hist = new Float64Array(256);
   let n = 0;
@@ -583,12 +1370,23 @@ function cleanPaper(cv: CV, pool: Pool, m: any) {
   }
   if (share < n * 0.3) return; // a picture, not a page of text
   const grain = Math.sqrt(spread / Math.max(1, below));
-  const hi = paper - Math.max(3, grain * 0.8);
-  const lo = hi - Math.max(8, grain * 1.4);
+  const hi = paper - Math.max(2.5, grain * 0.5);
+  const lo = hi - Math.max(5, grain * 0.75);
+  // Worked out at half size, which looks the same and takes a quarter of the time.
+  const half = new cv.Size(Math.ceil(m.cols / 2), Math.ceil(m.rows / 2));
   const around = pool.add(new cv.Mat());
-  cv.GaussianBlur(m, around, new cv.Size(0, 0), Math.max(1.4, Math.max(m.cols, m.rows) / 1400));
+  cv.resize(m, around, half, 0, 0, cv.INTER_AREA);
+  cv.GaussianBlur(around, around, new cv.Size(0, 0), Math.max(0.65, Math.max(m.cols, m.rows) / 2900));
+  // Evening out a dark corner also made its grain stronger. Allow for that.
+  const strongest = cv.minMaxLoc(light).maxVal || 255;
+  const power = pool.add(new cv.Mat());
+  cv.resize(light, power, half, 0, 0, cv.INTER_LINEAR);
+  cv.bitwise_not(around, around);
+  cv.multiply(around, power, around, 1 / strongest);
+  cv.bitwise_not(around, around);
   // keep = 1 on ink, 0 on paper, fading in between.
   around.convertTo(around, -1, -255 / (hi - lo), (255 * hi) / (hi - lo));
+  cv.resize(around, around, new cv.Size(m.cols, m.rows), 0, 0, cv.INTER_LINEAR);
   cv.bitwise_not(m, m);
   cv.multiply(m, around, m, 1 / 255);
   cv.bitwise_not(m, m);
@@ -670,7 +1468,8 @@ function cleanEdges(m: any) {
 
 function sharpen(cv: CV, pool: Pool, m: any, amount: number, sigma = 1.0) {
   const blur = pool.add(new cv.Mat());
-  cv.GaussianBlur(m, blur, new cv.Size(0, 0), sigma);
+  const k = Math.ceil(sigma * 1.7) * 2 + 1; // the default is wider, slower and looks the same
+  cv.GaussianBlur(m, blur, new cv.Size(k, k), sigma);
   cv.addWeighted(m, 1 + amount, blur, -amount, 0, m);
 }
 
@@ -703,76 +1502,50 @@ function applyFilter(
   filter: FilterMode,
   brightness: number,
   contrast: number,
-  flatGrey?: any,
 ) {
+  if (filter === 'bw') return bwRender(cv, pool, bwBase(cv, pool, rgba), brightness, contrast);
   // Work in RGB / grey so brightness and contrast never touch the alpha channel.
   let work: any;
   if (filter === 'original') {
     work = pool.add(new cv.Mat());
     cv.cvtColor(rgba, work, cv.COLOR_RGBA2RGB);
-  } else if (filter === 'grey') {
-    // A clean greyscale scan: shadows evened out, paper white, ink kept natural.
-    const gray = pool.add(new cv.Mat());
-    cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
-    work = flattenChannel(cv, pool, gray);
-    paperCurve(cv, work, 238, 1.25);
-    sharpen(cv, pool, work, 0.5, Math.max(1, Math.max(work.cols, work.rows) / 1800));
-    cleanEdges(work);
-    fixRim(cv, work);
-  } else if (filter === 'enhance') {
-    const rgb = pool.add(new cv.Mat());
-    cv.cvtColor(rgba, rgb, cv.COLOR_RGBA2RGB);
-    const chans = pool.add(new cv.MatVector());
-    cv.split(rgb, chans);
-    const flat = pool.add(new cv.MatVector());
-    for (let i = 0; i < 3; i++) {
-      const ch = chans.get(i);
-      pool.add(ch);
-      flat.push_back(flattenChannel(cv, pool, ch));
-    }
-    work = pool.add(new cv.Mat());
-    cv.merge(flat, work);
-    paperCurve(cv, work, 236, 1.45);
-    sharpen(cv, pool, work, 0.55, Math.max(1, Math.max(work.cols, work.rows) / 1800));
-    cleanEdges(work);
-    fixRim(cv, work);
   } else {
-    // Black & white
-    const flat = flatGrey ? pool.add(flatGrey.clone()) : bwBase(cv, pool, rgba);
-    // In B&W, Brightness moves the ink/paper cut-off (higher = more white,
-    // lighter strokes) and Contrast sets how crisp letter edges are. Shifting
-    // the picture's brightness wouldn't work: the cut-offs follow it.
-    const shift = brightness * 0.6;
-    // 1. Global cut-off: fills thick strokes and bold text solidly.
-    const global = pool.add(new cv.Mat());
-    const otsu = cv.threshold(flat, global, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
-    if (shift !== 0) cv.threshold(flat, global, Math.max(1, Math.min(254, otsu - shift)), 255, cv.THRESH_BINARY);
-    // 2. Local cut-off: keeps faint and thin text that the global one misses...
-    let block = Math.round(Math.max(flat.cols, flat.rows) / 60);
-    block = Math.max(11, block | 1);
-    const local = pool.add(new cv.Mat());
-    cv.adaptiveThreshold(flat, local, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, block, Math.max(1, 9 + brightness * 0.15));
-    // ...but only where the pixel is clearly darker than paper, so blank areas stay clean.
-    const paper = pool.add(new cv.Mat());
-    cv.threshold(flat, paper, Math.max(120, Math.min(250, 228 - shift)), 255, cv.THRESH_BINARY);
-    cv.bitwise_or(local, paper, local);
-    work = pool.add(new cv.Mat());
-    cv.bitwise_and(global, local, work);
-    if (Math.max(work.cols, work.rows) > 1600) cv.medianBlur(work, work, 3);
+    const map = studyPage(cv, pool, rgba);
+    const grey = filter === 'grey';
+    const natural: any[] = []; // even light only, for pictures
+    const cleaned: any[] = [];
+    const add = (ch: any, paper: any) => {
+      cleaned.push(flattenChannel(cv, pool, ch, paper, map.natural));
+      if (map.natural) natural.push(flattenChannel(cv, pool, ch, paper, null, false));
+    };
+    if (grey) {
+      // A clean greyscale scan: shadows evened out, paper white, ink kept natural.
+      const gray = pool.add(new cv.Mat());
+      cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
+      add(gray, greyOf(cv, pool, map.paper));
+    } else {
+      const chans = pool.add(new cv.MatVector());
+      cv.split(rgba, chans);
+      for (let i = 0; i < 3; i++) add(pool.add(chans.get(i)), map.paper[i]);
+    }
+    const join = (m: any[]) => {
+      if (m.length === 1) return m[0];
+      const v = pool.add(new cv.MatVector());
+      m.forEach((x) => v.push_back(x));
+      const out = pool.add(new cv.Mat());
+      cv.merge(v, out);
+      return out;
+    };
+    work = join(cleaned);
+    paperCurve(cv, work, 245, grey ? 1.4 : 1.7);
+    sharpen(cv, pool, work, grey ? 0.5 : 0.55, Math.max(1, Math.max(work.cols, work.rows) / 1800));
+    if (map.natural) {
+      const top = join(natural);
+      paperCurve(cv, top, 243, 1.08);
+      blendIn(cv, pool, work, top, map.natural);
+    }
     cleanEdges(work);
-    // Soften the hard 0/255 step by a hair and then tighten it again, which
-    // gives letters smooth, crisp edges instead of jagged pixel stairs.
-    cv.GaussianBlur(work, work, new cv.Size(0, 0), 0.8);
-    const edge = Math.max(1.2, 2 + contrast / 30);
-    work.convertTo(work, -1, edge, 128 * (1 - edge));
-    // Clear specks hugging the very edge (left over from the table's edge).
-    const e = Math.max(2, Math.round(Math.max(work.cols, work.rows) * 0.006));
-    const white = new cv.Scalar(255);
-    cv.rectangle(work, new cv.Point(0, 0), new cv.Point(work.cols - 1, e - 1), white, -1);
-    cv.rectangle(work, new cv.Point(0, work.rows - e), new cv.Point(work.cols - 1, work.rows - 1), white, -1);
-    cv.rectangle(work, new cv.Point(0, 0), new cv.Point(e - 1, work.rows - 1), white, -1);
-    cv.rectangle(work, new cv.Point(work.cols - e, 0), new cv.Point(work.cols - 1, work.rows - 1), white, -1);
-    return toRgba(cv, pool, work);
+    fixRim(cv, work);
   }
 
   if (brightness !== 0 || contrast !== 0) {
@@ -781,6 +1554,186 @@ function applyFilter(
     work.convertTo(work, -1, alpha, beta);
   }
 
+  return toRgba(cv, pool, work);
+}
+
+function greyOf(cv: CV, pool: Pool, rgb: any[]) {
+  const v = pool.add(new cv.MatVector());
+  rgb.forEach((x) => v.push_back(x));
+  const m = pool.add(new cv.Mat());
+  cv.merge(v, m);
+  const out = pool.add(new cv.Mat());
+  cv.cvtColor(m, out, cv.COLOR_RGB2GRAY);
+  return out;
+}
+
+// Lays `top` over `m` where the (small) mask is set, with a soft edge.
+function blendIn(cv: CV, pool: Pool, m: any, top: any, mask: any) {
+  const soft = pool.add(new cv.Mat());
+  cv.GaussianBlur(mask, soft, new cv.Size(0, 0), 1.2);
+  cv.resize(soft, soft, new cv.Size(m.cols, m.rows), 0, 0, cv.INTER_LINEAR);
+  const a: Uint8Array = soft.data;
+  const d: Uint8Array = m.data;
+  const t: Uint8Array = top.data;
+  const c = m.channels();
+  for (let i = 0; i < a.length; i++) {
+    if (!a[i]) continue;
+    for (let q = i * c; q < i * c + c; q++) d[q] += ((t[q] - d[q]) * a[i]) / 255;
+  }
+}
+
+// ---------- Black & white ----------
+interface BwBase {
+  flat: any;
+  pictures: any | null;
+  natural: any | null;
+}
+
+// Greyscale page with shadows and highlighter removed: the starting point for B&W.
+function bwBase(cv: CV, pool: Pool, rgba: any): BwBase {
+  const map = studyPage(cv, pool, rgba);
+  const gray = pool.add(new cv.Mat());
+  cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
+  const paper = greyOf(cv, pool, map.paper);
+  const pictures = map.pictures;
+  if (map.tints) {
+    // Highlighter ink is bright in at least one colour while print is dark in
+    // all of them, so the brightest colour shows the page without the marker.
+    const chans = pool.add(new cv.MatVector());
+    cv.split(rgba, chans);
+    let most: any = null;
+    for (let i = 0; i < 3; i++) {
+      const f = flattenChannel(cv, pool, pool.add(chans.get(i)), map.paper[i], null, false);
+      if (most) cv.max(most, f, most);
+      else most = f;
+    }
+    const bg = pool.add(new cv.Mat());
+    cv.resize(paper, bg, new cv.Size(gray.cols, gray.rows), 0, 0, cv.INTER_LINEAR);
+    cv.multiply(most, bg, most, 1 / 255);
+    blendIn(cv, pool, gray, most, map.tints);
+  }
+  const flat = flattenChannel(cv, pool, gray, paper, pictures);
+  // Smooth away grain along letter edges before deciding what's ink. Enlarged
+  // pages need a little more.
+  cv.GaussianBlur(flat, flat, new cv.Size(0, 0), Math.max(1, Math.max(flat.cols, flat.rows) / 2100));
+  const natural = pictures ? flattenChannel(cv, pool, gray, paper, null, false) : null;
+  if (natural) paperCurve(cv, natural, 243, 1.08);
+  return { flat, pictures, natural };
+}
+
+// Grain on a dim photo can leave small pale dots on the paper. A dot goes only
+// if it's tiny, pale, and nowhere near real writing, so full stops, the dots on
+// i's and dotted lines stay.
+function dropSpecks(cv: CV, pool: Pool, work: any, flat: any) {
+  const w: number = work.cols;
+  const h: number = work.rows;
+  const scale = Math.max(w, h) / 2400;
+  const ink = pool.add(new cv.Mat());
+  cv.threshold(work, ink, 250, 255, cv.THRESH_BINARY_INV);
+  const labels = pool.add(new cv.Mat());
+  const stats = pool.add(new cv.Mat());
+  const centres = pool.add(new cv.Mat());
+  const count: number = cv.connectedComponentsWithStats(ink, labels, stats, centres, 8, cv.CV_32S);
+  const small = 320 * scale * scale;
+  const tiny = 10 * scale * scale;
+  const st: Int32Array = stats.data32S;
+  const lb: Int32Array = labels.data32S;
+  const fd: Uint8Array = flat.data;
+  const darkest = new Uint8Array(count).fill(255);
+  for (let i = 0; i < lb.length; i++) if (lb[i] && fd[i] < darkest[lb[i]]) darkest[lb[i]] = fd[i];
+  // A coarse map of where the real writing is.
+  const cell = Math.max(8, Math.round(24 * scale));
+  const cw = Math.ceil(w / cell);
+  const ch = Math.ceil(h / cell);
+  const near = new Uint8Array(cw * ch);
+  const isSmall = (q: number) => st[q * 5 + 4] < small && darkest[q] > 130;
+  for (let i = 0; i < lb.length; i++) {
+    if (lb[i] && !isSmall(lb[i])) near[Math.floor(Math.floor(i / w) / cell) * cw + Math.floor((i % w) / cell)] = 1;
+  }
+  // Broken-up faint letters are small and pale too. Any piece next to writing
+  // counts as writing, and so does the piece next to that, along the line.
+  const spread = 45 * scale * scale;
+  let left: number[] = [];
+  for (let q = 1; q < count; q++) if (isSmall(q)) left.push(q);
+  for (let more = true; more; ) {
+    more = false;
+    const still: number[] = [];
+    for (const q of left) {
+      const cx = Math.floor((st[q * 5] + st[q * 5 + 2] / 2) / cell);
+      const cy = Math.floor((st[q * 5 + 1] + st[q * 5 + 3] / 2) / cell);
+      let writing = false;
+      if (st[q * 5 + 4] >= tiny) {
+        for (let y = Math.max(0, cy - 1); y <= Math.min(ch - 1, cy + 1); y++) {
+          for (let x = Math.max(0, cx - 1); x <= Math.min(cw - 1, cx + 1); x++) if (near[y * cw + x]) writing = true;
+        }
+      }
+      if (!writing) still.push(q);
+      else if (st[q * 5 + 4] >= spread && !near[cy * cw + cx]) {
+        near[cy * cw + cx] = 1;
+        more = true;
+      }
+    }
+    left = still;
+  }
+  if (!left.length) return;
+  const gone = new Uint8Array(count);
+  for (const q of left) gone[q] = 1;
+  const wd: Uint8Array = work.data;
+  for (let i = 0; i < wd.length; i++) if (gone[lb[i]]) wd[i] = 255;
+}
+
+function bwRender(cv: CV, pool: Pool, base: BwBase, brightness: number, contrast: number) {
+  const { flat } = base;
+  const long = Math.max(flat.cols, flat.rows);
+  // Brightness moves the ink/paper cut-off (higher = more white, lighter
+  // strokes) and Contrast sets how crisp letter edges are. Shifting the
+  // picture's brightness wouldn't work: the cut-offs follow it.
+  const shift = brightness * 0.6;
+  // The cut-off at each spot sits partway between the paper and the darkest ink
+  // nearby. Bold print gets a middling one, so letters keep their true weight;
+  // faint pencil gets a high one, so it still counts as ink.
+  const local = pool.add(new cv.Mat());
+  cv.resize(flat, local, new cv.Size(0, 0), 0.25, 0.25, cv.INTER_AREA);
+  const r = Math.max(5, Math.round(long / 500) | 1);
+  cv.erode(local, local, pool.add(cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(r, r))));
+  cv.GaussianBlur(local, local, new cv.Size(0, 0), r / 2);
+  cv.resize(local, local, new cv.Size(flat.cols, flat.rows), 0, 0, cv.INTER_LINEAR);
+  const lut: number[] = [];
+  for (let i = 0; i < 256; i++) {
+    lut.push(Math.round(Math.max(60, Math.min(243, Math.max(178, Math.min(237, 248 - (248 - i) * 0.42)) - shift))));
+  }
+  const L = pool.add(cv.matFromArray(1, 256, cv.CV_8UC1, lut));
+  cv.LUT(local, L, local);
+  // Instead of a hard yes/no, fade over a few tones around the cut-off. That
+  // draws letters with smooth edges rather than pixel stairs. Paper itself
+  // always ends up pure white.
+  const work = pool.add(new cv.Mat(flat.rows, flat.cols, cv.CV_8UC1));
+  const crisp = Math.pow(2, contrast / 50);
+  const table = new Uint8Array(65536);
+  for (let t = 0; t < 256; t++) {
+    const up = Math.max(3, Math.min(26, 245 - t) / crisp);
+    const down = Math.max(5, Math.min(26, t * 0.12) / crisp);
+    for (let v = 0; v < 256; v++) {
+      const k = v >= t ? (v - t) / up : (v - t) / down;
+      table[t * 256 + v] = Math.round(255 * Math.min(1, Math.max(0, 0.5 + k / 2)));
+    }
+  }
+  const fd: Uint8Array = flat.data;
+  const td: Uint8Array = local.data;
+  const wd: Uint8Array = work.data;
+  for (let i = 0; i < wd.length; i++) wd[i] = table[td[i] * 256 + fd[i]];
+  dropSpecks(cv, pool, work, flat);
+  cleanEdges(work);
+  if (base.pictures) blendIn(cv, pool, work, base.natural, base.pictures);
+  // Clear specks hugging the very edge (left over from the table's edge).
+  if (!base.pictures) {
+    const e = Math.max(2, Math.round(long * 0.006));
+    const white = new cv.Scalar(255);
+    cv.rectangle(work, new cv.Point(0, 0), new cv.Point(work.cols - 1, e - 1), white, -1);
+    cv.rectangle(work, new cv.Point(0, work.rows - e), new cv.Point(work.cols - 1, work.rows - 1), white, -1);
+    cv.rectangle(work, new cv.Point(0, 0), new cv.Point(e - 1, work.rows - 1), white, -1);
+    cv.rectangle(work, new cv.Point(work.cols - e, 0), new cv.Point(work.cols - 1, work.rows - 1), white, -1);
+  }
   return toRgba(cv, pool, work);
 }
 
@@ -803,15 +1756,16 @@ function toImageData(m: any): ImageData {
   return new ImageData(new Uint8ClampedArray(m.data), m.cols, m.rows);
 }
 
-// Greyscale page with shadows removed: the starting point for B&W.
-function bwBase(cv: CV, pool: Pool, rgba: any) {
-  const gray = pool.add(new cv.Mat());
-  cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
-  return flattenChannel(cv, pool, gray);
-}
-
 // The last cleaned-up preview page, reused while sliders move.
-let cached: { id: string; mat: any } | null = null;
+let cached: { id: string; mat?: any; bw?: BwBase } | null = null;
+
+function dropCached() {
+  cached?.mat?.delete();
+  cached?.bw?.flat.delete();
+  cached?.bw?.pictures?.delete();
+  cached?.bw?.natural?.delete();
+  cached = null;
+}
 
 function adjustLight(cv: CV, pool: Pool, rgba: any, brightness: number, contrast: number) {
   if (brightness === 0 && contrast === 0) return rgba;
@@ -837,7 +1791,7 @@ async function handle(req: WorkerRequest): Promise<{ result: unknown; transfer: 
   try {
     if (req.type === 'warp') {
       const src = pool.add(cv.matFromImageData(req.image));
-      const out = toImageData(warp(cv, pool, src, req.corners, req.maxSize, req.maxSize, req.lens));
+      const out = toImageData(warp(cv, pool, src, req.corners, req.maxSize, req.maxSize, req.lens, req.extras));
       return { result: out, transfer: [out.data.buffer] };
     }
     if (req.type === 'filter') {
@@ -847,23 +1801,25 @@ async function handle(req: WorkerRequest): Promise<{ result: unknown; transfer: 
         // last. Keep the cleaned-up page and redo just that cheap step.
         const id = `${req.key}|${req.filter}`;
         if (!cached || cached.id !== id) {
-          cached?.mat.delete();
-          cached = null;
+          dropCached();
           const src = pool.add(cv.matFromImageData(req.image));
           const base = applyFilter(cv, pool, src, req.filter, 0, 0);
-          cached = { id, mat: base.clone() };
+          cached = { id, mat: copyOf(cv, base) };
         }
-        filtered = adjustLight(cv, pool, cached.mat, req.brightness, req.contrast);
+        filtered = adjustLight(cv, pool, cached!.mat, req.brightness, req.contrast);
       } else if (req.key) {
         // B&W: brightness moves the ink cut-off, so keep the step before it.
         const id = `${req.key}|bw`;
         if (!cached || cached.id !== id) {
-          cached?.mat.delete();
-          cached = null;
+          dropCached();
           const src = pool.add(cv.matFromImageData(req.image));
-          cached = { id, mat: bwBase(cv, pool, src).clone() };
+          const b = bwBase(cv, pool, src);
+          cached = {
+            id,
+            bw: { flat: copyOf(cv, b.flat), pictures: b.pictures && copyOf(cv, b.pictures), natural: b.natural && copyOf(cv, b.natural) },
+          };
         }
-        filtered = applyFilter(cv, pool, cached.mat, 'bw', req.brightness, req.contrast, cached.mat);
+        filtered = bwRender(cv, pool, cached!.bw!, req.brightness, req.contrast);
       } else {
         const src = pool.add(cv.matFromImageData(req.image));
         filtered = applyFilter(cv, pool, src, req.filter, req.brightness, req.contrast);
@@ -873,7 +1829,7 @@ async function handle(req: WorkerRequest): Promise<{ result: unknown; transfer: 
     }
     if (req.type === 'process') {
       const src = pool.add(cv.matFromImageData(req.image));
-      const flat = warp(cv, pool, src, req.corners, req.maxSize, Math.min(req.maxSize, 2400), req.lens);
+      const flat = warp(cv, pool, src, req.corners, req.maxSize, Math.min(req.maxSize, 2400), req.lens, req.extras);
       const filtered = applyFilter(cv, pool, flat, req.filter, req.brightness, req.contrast);
       const out = toImageData(rotate(cv, pool, filtered, req.rotation));
       return { result: out, transfer: [out.data.buffer] };

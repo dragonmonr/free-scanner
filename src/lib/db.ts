@@ -186,6 +186,9 @@ async function rewriteAll(key: CryptoKey | null) {
 
 // ---------- Documents ----------
 
+export const docBytes = (doc: ScanDoc) =>
+  doc.pages.reduce((s, p) => s + p.source.size + p.output.size + p.thumb.size, 0);
+
 export function summarize(doc: ScanDoc): DocSummary {
   return {
     id: doc.id,
@@ -194,6 +197,7 @@ export function summarize(doc: ScanDoc): DocSummary {
     updatedAt: doc.updatedAt,
     pageCount: doc.pages.length,
     thumb: doc.pages[0]?.thumb ?? null,
+    bytes: docBytes(doc),
   };
 }
 
@@ -244,6 +248,29 @@ export async function listDocs(): Promise<DocSummary[]> {
   const all = await request<unknown[]>(db.transaction(SUMMARIES).objectStore(SUMMARIES).getAll());
   const out = (await Promise.all(all.map((r) => decodeRecord<DocSummary>(r as DocSummary)))) as DocSummary[];
   return out.sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+/** Works out the size of documents saved before sizes were kept. Returns true if any were filled in. */
+export async function fillMissingSizes(docs: DocSummary[]): Promise<boolean> {
+  let changed = false;
+  for (const s of docs) {
+    if (s.bytes !== undefined) continue;
+    const key = await requireKey();
+    const doc = await loadDoc(s.id);
+    if (!doc || doc.updatedAt !== s.updatedAt || saving.has(s.id)) continue;
+    const rec = await encodeRecord(summarize(doc), key);
+    // Saved again, locked or deleted in the meantime? Leave it alone.
+    if (saving.has(s.id) || (key && !dataKey)) continue;
+    const tx = (await openDb()).transaction(SUMMARIES, 'readwrite');
+    const store = tx.objectStore(SUMMARIES);
+    const there = store.getKey(s.id);
+    there.onsuccess = () => {
+      if (there.result !== undefined) store.put(rec);
+    };
+    await done(tx);
+    changed = true;
+  }
+  return changed;
 }
 
 export async function deleteDoc(id: string): Promise<void> {

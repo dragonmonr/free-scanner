@@ -1,5 +1,5 @@
 // Talks to the image worker. Each call returns a promise.
-import type { Corners, FilterMode, Rotation, WorkerRequest } from './types';
+import type { Corners, Extras, FilterMode, Rotation, WorkerRequest } from './types';
 
 let worker: Worker | null = null;
 let nextId = 1;
@@ -58,8 +58,8 @@ export function refineCorners(image: ImageData, corners: Corners): Promise<Corne
   return call({ type: 'refine', image, corners });
 }
 
-export function warpPage(image: ImageData, corners: Corners, maxSize: number, lens?: number): Promise<ImageData> {
-  return call({ type: 'warp', image, corners, maxSize, lens });
+export function warpPage(image: ImageData, corners: Corners, maxSize: number, lens?: number, extras?: Extras): Promise<ImageData> {
+  return call({ type: 'warp', image, corners, maxSize, lens, extras });
 }
 
 export interface FilterOptions {
@@ -79,6 +79,8 @@ export function processPage(
   maxSize: number,
   o: FilterOptions,
   lens?: number,
+  extras?: Extras,
 ): Promise<ImageData> {
-  return call({ type: 'process', image, corners, maxSize, lens, ...o });
+  // Hands the pixels over instead of copying them, so `image` can't be used afterwards.
+  return call({ type: 'process', image, corners, maxSize, lens, extras, ...o }, [image.data.buffer]);
 }
