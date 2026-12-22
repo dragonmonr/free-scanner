@@ -15,11 +15,13 @@ import {
 } from './lib/db';
 import { longestSide, makeThumb, THUMB_SIZE, uid } from './lib/image';
 import { openSystemCamera, scanWithSystemCamera } from './lib/systemCamera';
+import { hiddenByPicker, PICKER_GRACE_SECONDS } from './lib/pickerGrace';
 import { setSafeToUpdate } from './lib/updates';
 import { draftFromFile, draftFromPage, renderDraft, type Draft } from './lib/pages';
 import type { DocSummary, Page, ScanDoc } from './lib/types';
 import AdjustScreen from './screens/AdjustScreen';
 import CameraScreen from './screens/CameraScreen';
+import BatchScreen from './screens/BatchScreen';
 import CropScreen from './screens/CropScreen';
 import DocumentScreen from './screens/DocumentScreen';
 import ExportSheet from './screens/ExportSheet';
@@ -31,7 +33,8 @@ import SecurityScreen, { autoLockSeconds } from './screens/SecurityScreen';
 
 type View =
   | { name: 'home' }
-  | { name: 'camera' }
+  | { name: 'camera'; batch?: boolean }
+  | { name: 'batch' }
   | { name: 'crop'; draft: Draft }
   | { name: 'adjust'; draft: Draft }
   | { name: 'document' }
@@ -105,6 +108,7 @@ export default function App() {
   const commit = useCallback(
     async (next: ScanDoc) => {
       next = { ...next, updatedAt: Date.now() };
+      docRef.current = next;
       setDoc(next);
       try {
         await saveDoc(next);
@@ -139,6 +143,8 @@ export default function App() {
       case 'ocr':
       case 'page':
         return { name: 'document' };
+      case 'batch':
+        return docRef.current?.pages.length ? { name: 'document' } : { name: 'home' };
       default:
         return { name: 'home' };
     }
@@ -204,6 +210,7 @@ export default function App() {
   lockOnRef.current = lockOn;
   useEffect(() => {
     let hiddenAt = 0;
+    let limit = 0;
     const onVis = () => {
       if (!lockOnRef.current) {
         document.body.classList.remove('concealed');
@@ -212,10 +219,12 @@ export default function App() {
       if (document.hidden) {
         document.body.classList.add('concealed');
         hiddenAt = Date.now();
-        if (autoLockSeconds() === 0) lockNow();
+        const picking = hiddenByPicker();
+        limit = picking ? Math.max(autoLockSeconds(), PICKER_GRACE_SECONDS) : autoLockSeconds();
+        if (limit === 0) lockNow();
       } else {
         document.body.classList.remove('concealed');
-        if (hiddenAt && Date.now() - hiddenAt >= autoLockSeconds() * 1000) lockNow();
+        if (hiddenAt && Date.now() - hiddenAt >= limit * 1000) lockNow();
         hiddenAt = 0;
       }
     };
@@ -246,6 +255,61 @@ export default function App() {
   function startScan() {
     if (scanWithSystemCamera()) openSystemCamera((f) => openPhoto(f));
     else go({ name: 'camera' });
+  }
+
+  // ---------- Batch scanning: many pages in a row ----------
+  // Photos are cropped and cleaned up automatically, one after another in the
+  // background, while the person keeps taking pictures.
+  const [batch, setBatch] = useState({ pending: 0, added: 0, failed: 0 });
+  const batchChain = useRef<Promise<void>>(Promise.resolve());
+  const batchDocRef = useRef<ScanDoc | null>(null);
+  const batchFailed = useRef(0);
+
+  function startBatch() {
+    batchDocRef.current = docRef.current ?? newDoc();
+    batchFailed.current = 0;
+    setBatch({ pending: 0, added: 0, failed: 0 });
+    if (scanWithSystemCamera()) {
+      go({ name: 'batch' });
+      openSystemCamera(addBatchPhoto);
+    } else {
+      go({ name: 'camera', batch: true });
+    }
+  }
+
+  function addBatchPhoto(file: Blob) {
+    setBatch((b) => ({ ...b, pending: b.pending + 1 }));
+    batchChain.current = batchChain.current.then(async () => {
+      try {
+        const page = await renderDraft(await draftFromFile(file));
+        const mine = batchDocRef.current!;
+        const cur = docRef.current && docRef.current.id === mine.id ? docRef.current : mine;
+        const next = { ...cur, pages: [...cur.pages, page] };
+        batchDocRef.current = next;
+        await commit(next);
+        // Left the batch already (e.g. back to the library): don't keep it open.
+        if (viewRef.current.name === 'home') setDoc(null);
+        setBatch((b) => ({ ...b, pending: b.pending - 1, added: b.added + 1 }));
+      } catch {
+        batchFailed.current++;
+        setBatch((b) => ({ ...b, pending: b.pending - 1, failed: b.failed + 1 }));
+      }
+    });
+  }
+
+  async function finishBatch() {
+    setBusy('Finishing your pages…');
+    await batchChain.current;
+    setBusy(null);
+    const d = batchDocRef.current;
+    const failed = batchFailed.current;
+    if (d && d.pages.length) {
+      setDoc(d);
+      go({ name: 'document' });
+    } else {
+      go({ name: 'home' });
+    }
+    if (failed) say(`${failed} photo${failed === 1 ? '' : 's'} couldn't be added.`, true);
   }
 
   async function openPhoto(file: Blob) {
@@ -397,6 +461,7 @@ export default function App() {
           docs={docs}
           error={libError}
           onScan={startScan}
+          onBatchScan={startBatch}
           onImport={importFiles}
           onOpen={openDoc}
           onRename={rename}
@@ -408,7 +473,38 @@ export default function App() {
       )}
 
       {view.name === 'camera' && (
-        <CameraScreen pageCount={pageCount} onClose={back} onPhoto={openPhoto} onFiles={importFiles} />
+        <CameraScreen
+          key={view.batch ? 'batch' : 'single'}
+          pageCount={pageCount}
+          onClose={view.batch ? finishBatch : back}
+          onPhoto={openPhoto}
+          onFiles={importFiles}
+          batch={!!view.batch}
+          onBatchChange={(on) => {
+            if (on) {
+              batchDocRef.current = docRef.current ?? newDoc();
+              batchFailed.current = 0;
+              setBatch({ pending: 0, added: 0, failed: 0 });
+            }
+            setView({ name: 'camera', batch: on });
+          }}
+          onBatchPhoto={addBatchPhoto}
+          batchAdded={batch.added}
+          batchPending={batch.pending}
+          lastThumb={batch.added ? (doc?.pages[doc.pages.length - 1]?.thumb ?? null) : null}
+          onBatchDone={finishBatch}
+        />
+      )}
+
+      {view.name === 'batch' && (
+        <BatchScreen
+          pages={doc?.pages ?? []}
+          added={batch.added}
+          pending={batch.pending}
+          failed={batch.failed}
+          onNext={() => openSystemCamera(addBatchPhoto)}
+          onDone={finishBatch}
+        />
       )}
 
       {view.name === 'crop' && (
@@ -444,6 +540,7 @@ export default function App() {
           onBack={() => go({ name: 'home' })}
           onRename={(name) => commit({ ...doc, name })}
           onAddScan={startScan}
+          onAddBatch={startBatch}
           onAddFiles={importFiles}
           onViewPage={(i) => go({ name: 'page', index: i })}
           onMovePage={movePage}

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { IconClose, IconImage, IconTorch } from '../components/Icons';
+import { IconCheck, IconClose, IconImage, IconTorch } from '../components/Icons';
+import { Thumb } from '../components/Thumb';
 import { detectCorners } from '../lib/cvClient';
 import { canvasToBlob } from '../lib/image';
 import { rememberStillPhotoFailed } from '../lib/systemCamera';
@@ -10,6 +11,14 @@ interface Props {
   onFiles: (files: File[]) => void;
   onClose: () => void;
   pageCount: number;
+  /** Batch mode: the camera stays open and every photo becomes a page. */
+  batch?: boolean;
+  onBatchChange?: (on: boolean) => void;
+  onBatchPhoto?: (photo: Blob) => void;
+  batchAdded?: number;
+  batchPending?: number;
+  lastThumb?: Blob | null;
+  onBatchDone?: () => void;
 }
 
 type CamState =
@@ -177,7 +186,21 @@ async function matchPreview(photo: Blob, v: HTMLVideoElement): Promise<Blob> {
   }
 }
 
-export default function CameraScreen({ onPhoto, onFiles, onClose, pageCount }: Props) {
+export default function CameraScreen({
+  onPhoto,
+  onFiles,
+  onClose,
+  pageCount,
+  batch = false,
+  onBatchChange,
+  onBatchPhoto,
+  batchAdded = 0,
+  batchPending = 0,
+  lastThumb = null,
+  onBatchDone,
+}: Props) {
+  const batchTotal = batchAdded + batchPending;
+  const deliver = (photo: Blob) => (batch && onBatchPhoto ? onBatchPhoto(photo) : onPhoto(photo));
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const capsRef = useRef<TrackCaps>({});
@@ -382,7 +405,7 @@ export default function CameraScreen({ onPhoto, onFiles, onClose, pageCount }: P
       if (!blob.size) throw new Error('empty');
       const upright = await matchPreview(blob, v);
       if (gone()) return;
-      onPhoto(upright);
+      deliver(upright);
     } catch {
       if (gone()) return;
       setUseSystemCam(true);
@@ -450,8 +473,9 @@ export default function CameraScreen({ onPhoto, onFiles, onClose, pageCount }: P
   function pickFromSystemCamera(e: React.ChangeEvent<HTMLInputElement>) {
     const f = e.target.files?.[0];
     e.target.value = '';
-    if (f) onPhoto(f);
-    else setAttempt((n) => n + 1);
+    if (f) deliver(f);
+    // In batch mode, or if nothing was taken, bring the preview back.
+    if (!f || batch) setAttempt((n) => n + 1);
   }
 
   const statusText =
@@ -463,6 +487,10 @@ export default function CameraScreen({ onPhoto, onFiles, onClose, pageCount }: P
           ? 'Taking photo. Keep still…'
           : notice
             ? notice
+            : batch
+              ? batchTotal
+                ? `Page ${batchTotal} taken. Line up the next one.`
+                : 'Batch: tap the button for each page.'
             : live
               ? useSystemCam
                 ? 'Page found. Tap the button to take the photo.'
@@ -475,7 +503,7 @@ export default function CameraScreen({ onPhoto, onFiles, onClose, pageCount }: P
         <button className="icon-btn light" onClick={onClose} aria-label="Close camera">
           <IconClose />
         </button>
-        {pageCount > 0 && <span className="cam-count">{pageCount} page{pageCount === 1 ? '' : 's'}</span>}
+        {pageCount > 0 && !batch && <span className="cam-count">{pageCount} page{pageCount === 1 ? '' : 's'}</span>}
         {torchOk && state.kind === 'live' ? (
           <button
             className={`icon-btn light${torchOn ? ' on' : ''}`}
@@ -549,13 +577,35 @@ export default function CameraScreen({ onPhoto, onFiles, onClose, pageCount }: P
           </button>
         </div>
         <button
-          className={`shutter${shot !== 'idle' ? ' busy' : ''}`}
+          className={`shutter${shot !== 'idle' ? ' busy' : ''}${batch ? ' batch' : ''}`}
           onClick={shoot}
           disabled={(state.kind !== 'live' && !useSystemCam) || shot !== 'idle'}
           aria-label="Take photo"
         />
-        <div className="cam-side" />
+        <div className="cam-side">
+          {batch && batchTotal > 0 && (
+            <button onClick={onBatchDone} aria-label={`Done, ${batchTotal} pages`} className="batch-done">
+              <span className="batch-thumb">
+                {lastThumb ? <Thumb blob={lastThumb} /> : <span className="spinner light" />}
+                <span className="batch-badge">{batchTotal}</span>
+              </span>
+              <span className="cam-label">
+                <IconCheck style={{ width: 14, height: 14, verticalAlign: -2 }} /> Done
+              </span>
+            </button>
+          )}
+        </div>
       </div>
+      {onBatchChange && (
+        <div className="cam-modes" role="radiogroup" aria-label="Capture mode">
+          <button role="radio" aria-checked={!batch} className={!batch ? 'on' : ''} onClick={() => batch && !batchTotal && onBatchChange(false)} disabled={batch && batchTotal > 0}>
+            Single
+          </button>
+          <button role="radio" aria-checked={batch} className={batch ? 'on' : ''} onClick={() => !batch && onBatchChange(true)}>
+            Batch
+          </button>
+        </div>
+      )}
 
       <input
         ref={fileRef}
